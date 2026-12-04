@@ -67,7 +67,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -403,18 +403,27 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
-                            if cfg!(windows)
-                                && log::log_enabled!(target: "rustdesk_video_perf", log::Level::Trace)
-                            {
-                                for (&display, video) in &self.video_threads {
-                                    let callback_fps = fps.get(&display).copied().unwrap_or_default();
-                                    let decode_queue = video.video_queue.read().unwrap().len();
-                                    log::trace!(
-                                        target: "rustdesk_video_perf",
-                                        "viewer display={display} window_ms={elapsed} direct={direct} transport={stream_type} codec={:?} session_receive_bytes_per_sec={receive_bytes_per_sec} callback_fps={callback_fps} decode_queue_depth={decode_queue}",
-                                        self.video_format,
-                                    );
-                                }
+                            for (&display, video) in &self.video_threads {
+                                let Some(perf) = &video.perf else {
+                                    continue;
+                                };
+                                let metrics = std::mem::take(&mut perf.lock().unwrap().window);
+                                let callback_fps = fps.get(&display).copied().unwrap_or_default();
+                                let decode_queue = video.video_queue.read().unwrap().len();
+                                log::trace!(
+                                    target: "rustdesk_video_perf",
+                                    concat!(
+                                        "viewer display={} window_ms={} direct={} transport={} codec={:?} ",
+                                        "session_receive_bytes_per_sec={} callback_fps={} decode_queue_depth={} ",
+                                        "video_messages_received={} queue_depth_sample_max={} queue_replacements={} ",
+                                        "rgba_callbacks={} texture_callbacks={} callback_gap_max_us={}"
+                                    ),
+                                    display, elapsed, direct, stream_type, self.video_format,
+                                    receive_bytes_per_sec, callback_fps, decode_queue,
+                                    metrics.video_messages_received, metrics.queue_depth_sample_max,
+                                    metrics.queue_replacements, metrics.rgba_callbacks,
+                                    metrics.texture_callbacks, metrics.callback_gap_max.as_micros(),
+                                );
                             }
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
@@ -1728,13 +1737,25 @@ impl<T: InvokeUiSession> Remote<T> {
                         return true;
                     };
                     if Self::contains_key_frame(&vf) {
+                        if let Some(perf) = &thread.perf {
+                            perf.lock().unwrap().window.video_messages_received += 1;
+                        }
                         thread
                             .video_sender
                             .send(MediaData::VideoFrame(Box::new(vf)))
                             .ok();
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
+                        let replaced = video_queue.force_push(vf).is_some();
+                        if let Some(perf) = &thread.perf {
+                            let depth = if replaced {
+                                video_queue.capacity()
+                            } else {
+                                video_queue.len()
+                            };
+                            perf.lock().unwrap().record_queue_sample(depth, replaced);
+                        }
+                        if replaced {
                             drop(video_queue);
                             self.handler.refresh_video(display as _);
                         } else {
@@ -2906,6 +2927,9 @@ impl<T: InvokeUiSession> Remote<T> {
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
+        let perf = (cfg!(windows)
+            && log::log_enabled!(target: "rustdesk_video_perf", log::Level::Trace))
+        .then(|| Arc::new(Mutex::new(ViewerVideoPerf::default())));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
@@ -2913,6 +2937,7 @@ impl<T: InvokeUiSession> Remote<T> {
             frame_count: frame_count.clone(),
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
+            perf: perf.clone(),
         };
         let handler = self.handler.ui_handler.clone();
         crate::client::start_video_thread(
@@ -2928,6 +2953,11 @@ impl<T: InvokeUiSession> Remote<T> {
                   _texture: *mut c_void,
                   pixelbuffer: bool| {
                 *frame_count.write().unwrap() += 1;
+                if let Some(perf) = &perf {
+                    perf.lock()
+                        .unwrap()
+                        .record_callback(Instant::now(), pixelbuffer);
+                }
                 if pixelbuffer {
                     handler.on_rgba(display, data);
                 } else {
@@ -3156,6 +3186,41 @@ struct FpsControl {
     inactive_counter: usize,
 }
 
+#[derive(Default)]
+struct ViewerVideoPerf {
+    window: ViewerVideoPerfWindow,
+    last_callback: Option<Instant>,
+}
+
+#[derive(Default)]
+struct ViewerVideoPerfWindow {
+    video_messages_received: usize,
+    queue_depth_sample_max: usize,
+    queue_replacements: usize,
+    rgba_callbacks: usize,
+    texture_callbacks: usize,
+    callback_gap_max: Duration,
+}
+
+impl ViewerVideoPerf {
+    fn record_queue_sample(&mut self, depth: usize, replaced: bool) {
+        self.window.video_messages_received += 1;
+        self.window.queue_depth_sample_max = self.window.queue_depth_sample_max.max(depth);
+        self.window.queue_replacements += replaced as usize;
+    }
+
+    fn record_callback(&mut self, now: Instant, pixelbuffer: bool) {
+        if let Some(previous) = self.last_callback.replace(now) {
+            self.window.callback_gap_max = self.window.callback_gap_max.max(now - previous);
+        }
+        if pixelbuffer {
+            self.window.rgba_callbacks += 1;
+        } else {
+            self.window.texture_callbacks += 1;
+        }
+    }
+}
+
 struct VideoThread {
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     video_sender: MediaSender,
@@ -3163,6 +3228,7 @@ struct VideoThread {
     frame_count: Arc<RwLock<usize>>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
+    perf: Option<Arc<Mutex<ViewerVideoPerf>>>,
 }
 
 impl Drop for VideoThread {
@@ -3253,6 +3319,7 @@ mod tests {
                 frame_count: Default::default(),
                 discard_queue: Default::default(),
                 fps_control: Default::default(),
+                perf: None,
             },
         );
 
