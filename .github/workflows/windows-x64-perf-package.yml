@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  SOURCE_SHA: '143918682fbec6fd8e731cf03bd2d3d5c1061af4'
+  SOURCE_SHA: 'f43ff9cc6ec94656a13dbf13e22a1da414fa8201'
   FLUTTER_VERSION: '3.24.5'
   VCPKG_COMMIT_ID: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
   VCPKG_CMAKE_VERSION: '4.3.0'
@@ -135,7 +135,7 @@ jobs:
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-perf-143918682
+          name: rustdesk-windows-x64-perf-f43ff9cc6
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7
