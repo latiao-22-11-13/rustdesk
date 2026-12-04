@@ -889,6 +889,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
+                        perf.as_mut().map(|metrics| &mut metrics.fresh_video),
                     )?;
                     if let (Some(perf), Some(capture), Some(prepare), Some(encode)) =
                         (perf.as_mut(), capture_time, prepare_time, encode_started)
@@ -960,6 +961,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
+                            perf.as_mut().map(|metrics| &mut metrics.warmup_video),
                         )?
                         .send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
@@ -1050,6 +1052,31 @@ fn run(vs: VideoService) -> ResultType<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct VideoStagePerf {
+    samples: u64,
+    total: Duration,
+    peak: Duration,
+}
+
+impl VideoStagePerf {
+    fn record(&mut self, time: Duration) {
+        self.samples += 1;
+        self.total += time;
+        self.peak = self.peak.max(time);
+    }
+
+    fn mean_us(&self) -> u128 {
+        self.total.as_micros() / u128::from(self.samples.max(1))
+    }
+}
+
+#[derive(Default)]
+struct VideoSendPerf {
+    encode: VideoStagePerf,
+    enqueue: VideoStagePerf,
+}
+
 struct VideoPerf {
     started: Instant,
     frames: u64,
@@ -1057,6 +1084,8 @@ struct VideoPerf {
     prepare_total: Duration,
     encode_enqueue_total: Duration,
     handoff_wait_max: Duration,
+    fresh_video: VideoSendPerf,
+    warmup_video: VideoSendPerf,
 }
 
 impl VideoPerf {
@@ -1068,6 +1097,8 @@ impl VideoPerf {
             prepare_total: Duration::ZERO,
             encode_enqueue_total: Duration::ZERO,
             handoff_wait_max: Duration::ZERO,
+            fresh_video: VideoSendPerf::default(),
+            warmup_video: VideoSendPerf::default(),
         }
     }
 
@@ -1090,7 +1121,14 @@ impl VideoPerf {
         let samples = self.frames.max(1) as u128;
         log::trace!(
             target: "rustdesk_video_perf",
-            "host display={display} window_ms={} sampled_frames={} target_interval_us={} hardware_encoder={} texture_input={} capture_mean_us={} prepare_mean_us={} encode_enqueue_mean_us={} handoff_wait_max_us={}",
+            concat!(
+                "host display={} window_ms={} sampled_frames={} target_interval_us={} hardware_encoder={} ",
+                "texture_input={} capture_mean_us={} prepare_mean_us={} encode_enqueue_mean_us={} handoff_wait_max_us={} ",
+                "fresh_encode_calls={} fresh_encode_mean_us={} fresh_encode_max_us={} ",
+                "fresh_enqueue_calls={} fresh_enqueue_mean_us={} fresh_enqueue_max_us={} ",
+                "warmup_encode_calls={} warmup_encode_max_us={} warmup_enqueue_calls={} warmup_enqueue_max_us={}"
+            ),
+            display,
             elapsed.as_millis(),
             self.frames,
             frame_interval.as_micros(),
@@ -1100,6 +1138,16 @@ impl VideoPerf {
             self.prepare_total.as_micros() / samples,
             self.encode_enqueue_total.as_micros() / samples,
             self.handoff_wait_max.as_micros(),
+            self.fresh_video.encode.samples,
+            self.fresh_video.encode.mean_us(),
+            self.fresh_video.encode.peak.as_micros(),
+            self.fresh_video.enqueue.samples,
+            self.fresh_video.enqueue.mean_us(),
+            self.fresh_video.enqueue.peak.as_micros(),
+            self.warmup_video.encode.samples,
+            self.warmup_video.encode.peak.as_micros(),
+            self.warmup_video.enqueue.samples,
+            self.warmup_video.enqueue.peak.as_micros(),
         );
         *self = Self::new();
     }
@@ -1359,6 +1407,7 @@ fn handle_one_frame(
     encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
+    mut perf: Option<&mut VideoSendPerf>,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
@@ -1373,7 +1422,12 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
-    match encoder.encode_to_message(frame, ms) {
+    let encode_started = perf.as_ref().map(|_| Instant::now());
+    let encoded = encoder.encode_to_message(frame, ms);
+    if let (Some(perf), Some(started)) = (perf.as_deref_mut(), encode_started) {
+        perf.encode.record(started.elapsed());
+    }
+    match encoded {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
@@ -1385,7 +1439,11 @@ fn handle_one_frame(
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, width, height));
+            let enqueue_started = perf.as_ref().map(|_| Instant::now());
             send_conn_ids = sp.send_video_frame(msg);
+            if let (Some(perf), Some(started)) = (perf, enqueue_started) {
+                perf.enqueue.record(started.elapsed());
+            }
         }
         Err(e) => {
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
