@@ -393,6 +393,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             fps_instant = Instant::now();
                             let mut speed = self.data_count.swap(0, Ordering::Relaxed);
                             speed = speed * 1000 / elapsed as usize;
+                            let receive_bytes_per_sec = speed;
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
@@ -402,6 +403,19 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
+                            if cfg!(windows)
+                                && log::log_enabled!(target: "rustdesk_video_perf", log::Level::Trace)
+                            {
+                                for (&display, video) in &self.video_threads {
+                                    let callback_fps = fps.get(&display).copied().unwrap_or_default();
+                                    let decode_queue = video.video_queue.read().unwrap().len();
+                                    log::trace!(
+                                        target: "rustdesk_video_perf",
+                                        "viewer display={display} window_ms={elapsed} direct={direct} transport={stream_type} codec={:?} session_receive_bytes_per_sec={receive_bytes_per_sec} callback_fps={callback_fps} decode_queue_depth={decode_queue}",
+                                        self.video_format,
+                                    );
+                                }
+                            }
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {

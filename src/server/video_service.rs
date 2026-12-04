@@ -745,6 +745,10 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
 
+    let mut perf = (cfg!(windows)
+        && log::log_enabled!(target: "rustdesk_video_perf", log::Level::Trace))
+    .then(VideoPerf::new);
+
     while sp.ok() {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
@@ -815,8 +819,10 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        let capture_started = perf.as_ref().map(|_| Instant::now());
         let res = match c.frame(spf) {
             Ok(frame) => {
+                let capture_time = capture_started.map(|started| started.elapsed());
                 repeat_encode_counter = 0;
                 if frame.valid() {
                     let screenshot_key = (vs.source, display_idx);
@@ -866,8 +872,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
+                    let prepare_started = capture_time.map(|_| Instant::now());
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
+                    let prepare_time = prepare_started.map(|started| started.elapsed());
+                    let encode_started = capture_time.map(|_| Instant::now());
                     let result = handle_one_frame(
                         display_idx,
                         &sp,
@@ -881,6 +890,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    if let (Some(perf), Some(capture), Some(prepare), Some(encode)) =
+                        (perf.as_mut(), capture_time, prepare_time, encode_started)
+                    {
+                        perf.record_frame(capture, prepare, encode.elapsed());
+                    }
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
@@ -1021,6 +1035,10 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
+        if let Some(perf) = perf.as_mut() {
+            perf.record_handoff_wait(wait_begin.elapsed());
+            perf.report(display_idx, spf, &encoder);
+        }
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
@@ -1030,6 +1048,61 @@ fn run(vs: VideoService) -> ResultType<()> {
     }
 
     Ok(())
+}
+
+struct VideoPerf {
+    started: Instant,
+    frames: u64,
+    capture_total: Duration,
+    prepare_total: Duration,
+    encode_enqueue_total: Duration,
+    handoff_wait_max: Duration,
+}
+
+impl VideoPerf {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            frames: 0,
+            capture_total: Duration::ZERO,
+            prepare_total: Duration::ZERO,
+            encode_enqueue_total: Duration::ZERO,
+            handoff_wait_max: Duration::ZERO,
+        }
+    }
+
+    fn record_frame(&mut self, capture: Duration, prepare: Duration, encode_enqueue: Duration) {
+        self.frames += 1;
+        self.capture_total += capture;
+        self.prepare_total += prepare;
+        self.encode_enqueue_total += encode_enqueue;
+    }
+
+    fn record_handoff_wait(&mut self, wait: Duration) {
+        self.handoff_wait_max = self.handoff_wait_max.max(wait);
+    }
+
+    fn report(&mut self, display: usize, frame_interval: Duration, encoder: &Encoder) {
+        let elapsed = self.started.elapsed();
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let samples = self.frames.max(1) as u128;
+        log::trace!(
+            target: "rustdesk_video_perf",
+            "host display={display} window_ms={} sampled_frames={} target_interval_us={} hardware_encoder={} texture_input={} capture_mean_us={} prepare_mean_us={} encode_enqueue_mean_us={} handoff_wait_max_us={}",
+            elapsed.as_millis(),
+            self.frames,
+            frame_interval.as_micros(),
+            encoder.is_hardware(),
+            encoder.input_texture(),
+            self.capture_total.as_micros() / samples,
+            self.prepare_total.as_micros() / samples,
+            self.encode_enqueue_total.as_micros() / samples,
+            self.handoff_wait_max.as_micros(),
+        );
+        *self = Self::new();
+    }
 }
 
 struct Raii {
