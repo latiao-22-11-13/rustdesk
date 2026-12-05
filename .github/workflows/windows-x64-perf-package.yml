@@ -49,7 +49,7 @@ jobs:
           name: bridge-artifact
           path: ./
 
-      - name: Isolate the test identity from installed RustDesk
+      - name: Isolate the test identity and apply 2K high-refresh performance patches
         shell: pwsh
         run: |
           function Replace-Exact($Path, $Original, $Replacement) {
@@ -81,6 +81,98 @@ jobs:
           Replace-Exact $config 'is_some_hard_opton("disable-installation")' 'true'
           Replace-Exact 'src/core_main.rs' '            crate::platform::try_remove_temp_update_files();' '            // The portable test build leaves installed RustDesk update files alone.'
           Replace-Exact 'src/privacy_mode/win_topmost_window.rs' '"RuntimeBroker_rustdesk.exe"' '"RuntimeBroker_rustdeskperf.exe"'
+
+          # 1) Prevent elevated --noinstall from triggering portable_service (which forces gdi:true, disables VRamEncoder, and causes 5s restarts).
+          Replace-Exact 'src/core_main.rs' "    if args.contains(&`"--noinstall`".to_string()) {`n        args.clear();`n    }" "    let _no_install = args.contains(&`"--noinstall`".to_string());`n    if _no_install {`n        args.clear();`n    }"
+          Replace-Exact 'src/core_main.rs' "        _is_quick_support |= !crate::platform::is_installed()`n            && args.is_empty()`n            && (is_quick_support_exe(&arg_exe)`n                || config::LocalConfig::get_option(`"pre-elevate-service`") == `"Y`"`n                || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));" "        _is_quick_support |= !crate::platform::is_installed()`n            && !_no_install`n            && args.is_empty()`n            && (is_quick_support_exe(&arg_exe)`n                || config::LocalConfig::get_option(`"pre-elevate-service`") == `"Y`"`n                || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));"
+
+          # 2) Enable 1ms Windows timer resolution in video_service::run for accurate 120-180 FPS pacing.
+          $hiresGuard = @'
+          #[cfg(windows)]
+          struct HighResTimerGuard(bool);
+
+          #[cfg(windows)]
+          impl HighResTimerGuard {
+              fn new() -> Self {
+                  #[link(name = "winmm")]
+                  extern "system" {
+                      fn timeBeginPeriod(u_period: u32) -> u32;
+                  }
+                  Self(unsafe { timeBeginPeriod(1) == 0 })
+              }
+          }
+
+          #[cfg(windows)]
+          impl Drop for HighResTimerGuard {
+              fn drop(&mut self) {
+                  if self.0 {
+                      #[link(name = "winmm")]
+                      extern "system" {
+                          fn timeEndPeriod(u_period: u32) -> u32;
+                      }
+                      unsafe {
+                          timeEndPeriod(1);
+                      }
+                  }
+              }
+          }
+
+          fn run(vs: VideoService) -> ResultType<()> {
+              let mut _raii = Raii::new(vs.idx, vs.sp.name());
+              #[cfg(windows)]
+              let _high_res_timer = HighResTimerGuard::new();
+          '@
+          Replace-Exact 'src/server/video_service.rs' "fn run(vs: VideoService) -> ResultType<()> {`n    let mut _raii = Raii::new(vs.idx, vs.sp.name());" ($hiresGuard.Replace("`r`n", "`n"))
+
+          # 3) Raise FPS cap to 180 and remove direct-connection 9/10 haircut when decode queue is empty.
+          Replace-Exact 'src/server/video_qos.rs' 'pub const MAX_FPS: u32 = 120;' 'pub const MAX_FPS: u32 = 180;'
+          Replace-Exact 'src/client/io_loop.rs' "        let mut custom_fps = custom_fps.unwrap_or(30);`n        if custom_fps < 5 || custom_fps > 120 {`n            custom_fps = 30;`n        }" "        let custom_fps = custom_fps.unwrap_or(30).clamp(5, 180);"
+          Replace-Exact 'src/client/io_loop.rs' "        let mut limited_fps = if direct {`n            min_decode_fps * 9 / 10 // 30 got 27`n        } else {`n            min_decode_fps * 4 / 5 // 30 got 24`n        };" "        let mut limited_fps = if direct {`n            if max_queue_len <= 1 {`n                custom_fps`n            } else {`n                min_decode_fps`n            }`n        } else {`n            min_decode_fps * 4 / 5 // 30 got 24`n        };"
+
+          # 4) Vendor pinned hwcodec and apply AMD AMF ultralowlatency + speed preset for both VRAM and RAM encoders.
+          git clone https://github.com/rustdesk-org/hwcodec.git vendor/hwcodec
+          git -C vendor/hwcodec checkout ec38ebaf2454269d4c5668a57e3813c6e5541be7
+          git -C vendor/hwcodec submodule update --init --recursive
+          $amfOld = @'
+            if (name.find("amf") != std::string::npos) {
+              if ((ret = av_opt_set(priv_data, "query_timeout", "1000", 0)) < 0) {
+                LOG_ERROR(std::string("amf set_lantency_free failed, ret = ") + av_err2str(ret));
+                return false;
+              }
+            }
+          '@
+          $amfNew = @'
+            if (name.find("amf") != std::string::npos) {
+              if ((ret = av_opt_set(priv_data, "query_timeout", "1000", 0)) < 0) {
+                LOG_ERROR(std::string("amf set_lantency_free failed, ret = ") + av_err2str(ret));
+                return false;
+              }
+              int ull_ret = av_opt_set(priv_data, "usage", "ultralowlatency", 0);
+              if (ull_ret < 0) {
+                LOG_WARN(std::string("amf set opt usage ultralowlatency failed, ret = ") + av_err2str(ull_ret));
+              }
+              int spd_ret = av_opt_set(priv_data, "quality", "speed", 0);
+              if (spd_ret < 0) {
+                LOG_WARN(std::string("amf set opt quality speed failed, ret = ") + av_err2str(spd_ret));
+              }
+              int pa_ret = av_opt_set_int(priv_data, "preanalysis", 0, 0);
+              if (pa_ret < 0) {
+                LOG_WARN(std::string("amf set opt preanalysis 0 failed, ret = ") + av_err2str(pa_ret));
+              }
+              int vbaq_ret = av_opt_set_int(priv_data, "vbaq", 0, 0);
+              if (vbaq_ret < 0) {
+                LOG_WARN(std::string("amf set opt vbaq 0 failed, ret = ") + av_err2str(vbaq_ret));
+              }
+              LOG_INFO(std::string("amf low-latency profile applied for ") + name +
+                       " usage_ull=" + std::to_string(ull_ret >= 0) +
+                       " quality_speed=" + std::to_string(spd_ret >= 0) +
+                       " preanalysis_off=" + std::to_string(pa_ret >= 0) +
+                       " vbaq_off=" + std::to_string(vbaq_ret >= 0));
+            }
+          '@
+          Replace-Exact 'vendor/hwcodec/cpp/common/util.cpp' ($amfOld.Replace("`r`n", "`n")) ($amfNew.Replace("`r`n", "`n"))
+          $cargoPatch = "`n[patch.`"https://github.com/rustdesk-org/hwcodec`"]`nhwcodec = { path = `"vendor/hwcodec`" }`n"
+          [IO.File]::AppendAllText((Resolve-Path -LiteralPath 'Cargo.toml').Path, $cargoPatch)
 
       - name: Install LLVM and Clang
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
@@ -122,6 +214,15 @@ jobs:
           toolchain: '1.75'
           targets: x86_64-pc-windows-msvc
           components: rustfmt
+
+      - name: Refresh Cargo.lock for vendored hwcodec patch
+        shell: pwsh
+        run: |
+          cargo metadata --format-version 1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed after hwcodec patch' }
+          git diff -- Cargo.lock
+          cargo metadata --locked --format-version 1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata --locked failed after hwcodec patch' }
 
       - name: Set up pinned vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
@@ -175,13 +276,14 @@ jobs:
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
             'identity=RustDeskPerf'
+            'perf_patch=dxgi-vram-amf-ull-hires-timer-fps180'
             "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
 
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-isolated-perf-f43ff9cc6
+          name: rustdesk-windows-x64-isolated-perf-amf-v2
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7
