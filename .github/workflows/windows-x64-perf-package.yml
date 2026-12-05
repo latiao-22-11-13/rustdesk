@@ -1,4 +1,4 @@
-name: Windows x64 1440p baseline test package
+name: Windows x64 isolated 1440p test package
 
 on:
   push:
@@ -48,6 +48,39 @@ jobs:
         with:
           name: bridge-artifact
           path: ./
+
+      - name: Isolate the test identity from installed RustDesk
+        shell: pwsh
+        run: |
+          function Replace-Exact($Path, $Original, $Replacement) {
+            $fullPath = (Resolve-Path -LiteralPath $Path).Path
+            $content = [IO.File]::ReadAllText($fullPath).Replace("`r`n", "`n")
+            if ([regex]::Matches($content, [regex]::Escape($Original)).Count -ne 1) {
+              throw "Expected one match in $Path"
+            }
+            [IO.File]::WriteAllText($fullPath, $content.Replace($Original, $Replacement))
+          }
+
+          $config = 'libs/hbb_common/src/config.rs'
+          Replace-Exact $config 'RwLock::new("RustDesk".to_owned())' 'RwLock::new("RustDeskPerf".to_owned())'
+          Replace-Exact $config 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];' 'pub const RENDEZVOUS_SERVERS: &[&str] = &["127.0.0.1"];'
+          $macId = @'
+                      let mut id = 0u32;
+                      if let Ok(Some(ma)) = mac_address::get_mac_address() {
+                          for x in &ma.bytes()[2..] {
+                              id = (id << 8) | (*x as u32);
+                          }
+                          id &= 0x1FFFFFFF;
+                          log::info!("Generated id {}", id);
+                          Some(id.to_string())
+                      } else {
+                          None
+                      }
+          '@
+          Replace-Exact $config ($macId.Replace("`r`n", "`n")) '            Some(rand::thread_rng().gen_range(1_000_000_000..2_000_000_000).to_string())'
+          Replace-Exact $config 'is_some_hard_opton("disable-installation")' 'true'
+          Replace-Exact 'src/core_main.rs' '            crate::platform::try_remove_temp_update_files();' '            // The portable test build leaves installed RustDesk update files alone.'
+          Replace-Exact 'src/privacy_mode/win_topmost_window.rs' '"RuntimeBroker_rustdesk.exe"' '"RuntimeBroker_rustdeskperf.exe"'
 
       - name: Install LLVM and Clang
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
@@ -124,18 +157,31 @@ jobs:
           if (!(Test-Path ./rustdesk/rustdesk.exe) -or !(Test-Path ./rustdesk/flutter_windows.dll)) {
             throw 'The Windows executable or Flutter runtime is missing'
           }
+          Move-Item ./rustdesk/rustdesk.exe ./rustdesk/RustDeskPerf.exe
+          $app = Get-Item ./rustdesk/RustDeskPerf.exe
+          $smoke = Start-Process -FilePath $app.FullName -WorkingDirectory $app.DirectoryName -ArgumentList '--get-id' -WindowStyle Hidden -PassThru -Wait
+          if ($smoke.ExitCode -ne 0) { throw 'Isolated executable failed to start' }
+          $identity = Join-Path $env:APPDATA 'RustDeskPerf/config/RustDeskPerf.toml'
+          if (!(Test-Path -LiteralPath $identity) -or
+              (Get-Content -LiteralPath $identity -Raw) -notmatch '(?m)^enc_id\s*=\s*["''][^"''\r\n]+["'']\s*$') {
+            throw 'Expected an independent identity in the test profile'
+          }
+          if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'RustDesk/config/RustDesk.toml')) {
+            throw 'The test executable created the installed app profile'
+          }
           @(
             "source_sha=$actual"
             "workflow_sha=$env:GITHUB_SHA"
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
-            "rustdesk_exe_sha256=$((Get-FileHash ./rustdesk/rustdesk.exe -Algorithm SHA256).Hash)"
+            'identity=RustDeskPerf'
+            "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
 
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-perf-f43ff9cc6
+          name: rustdesk-windows-x64-isolated-perf-f43ff9cc6
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7
