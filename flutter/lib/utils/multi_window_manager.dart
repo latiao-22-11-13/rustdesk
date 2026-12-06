@@ -49,6 +49,8 @@ class MultiWindowCallResult {
   MultiWindowCallResult(this.windowId, this.result);
 }
 
+const kWindowActivateViewOnly = 'activate_view_only';
+
 /// Window Manager
 /// mainly use it in `Main Window`
 /// use it in sub window is not recommended
@@ -231,6 +233,7 @@ class RustDeskMultiWindowManager {
     bool? isRDP,
     bool? isSharedPassword,
     String? connToken,
+    bool startViewOnly = false,
   }) async {
     var params = {
       "type": type.index,
@@ -253,16 +256,22 @@ class RustDeskMultiWindowManager {
     if (loginMethod.isNotEmpty) {
       params['loginMethod'] = loginMethod;
     }
+    if (startViewOnly) {
+      params['startViewOnly'] = true;
+    }
     final msg = jsonEncode(params);
 
     // separate window for file transfer is not supported
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
-    if (windows.length > 1 || !openInTabs) {
+    if (startViewOnly || windows.length > 1 || !openInTabs) {
       for (final windowId in windows) {
         if (await DesktopMultiWindow.invokeMethod(
-            windowId, kWindowEventActiveSession, remoteId)) {
+          windowId,
+          startViewOnly ? kWindowActivateViewOnly : kWindowEventActiveSession,
+          remoteId,
+        )) {
           return MultiWindowCallResult(windowId, null);
         }
       }
@@ -278,6 +287,7 @@ class RustDeskMultiWindowManager {
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
+    bool startViewOnly = false,
   }) async {
     return await newSession(
       WindowType.RemoteDesktop,
@@ -289,6 +299,7 @@ class RustDeskMultiWindowManager {
       forceRelay: forceRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
+      startViewOnly: startViewOnly,
     );
   }
 

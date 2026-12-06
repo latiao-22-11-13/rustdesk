@@ -48,7 +48,9 @@ class RemotePage extends StatefulWidget {
     this.switchUuid,
     this.forceRelay,
     this.isSharedPassword,
-  }) : super(key: key) {
+    bool startViewOnly = false,
+  })  : _startViewOnly = SimpleWrapper(startViewOnly),
+        super(key: key) {
     initSharedStates(id);
   }
 
@@ -63,10 +65,20 @@ class RemotePage extends StatefulWidget {
   final String? switchUuid;
   final bool? forceRelay;
   final bool? isSharedPassword;
+  final SimpleWrapper<bool> _startViewOnly;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
+
+  Future<bool> enableViewOnly() async {
+    final state = _lastState.value;
+    if (state == null) {
+      _startViewOnly.value = true;
+      return true;
+    }
+    return ffi.enableViewOnly(id);
+  }
 
   void releaseMacOSInputForTabTransfer() {
     if (!isMacOS) return;
@@ -189,6 +201,7 @@ class _RemotePageState extends State<RemotePage>
       tabWindowId: widget.tabWindowId,
       display: widget.display,
       displays: widget.displays,
+      startViewOnly: widget._startViewOnly.value,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);

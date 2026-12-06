@@ -4118,6 +4118,47 @@ class FFI {
     ffiModel.waitForImageTimer = null;
   }
 
+  Future<bool>? _viewOnlyRequest;
+
+  Future<bool> enableViewOnly(String peerId) {
+    return _viewOnlyRequest ??= _enableViewOnly(peerId).whenComplete(() {
+      _viewOnlyRequest = null;
+    });
+  }
+
+  Future<bool> _enableViewOnly(String peerId) async {
+    if (closed) return false;
+    if (!bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: kOptionToggleViewOnly)) {
+      await bind.sessionToggleOption(
+          sessionId: sessionId, value: kOptionToggleViewOnly);
+    }
+    if (closed ||
+        !bind.sessionGetToggleOptionSync(
+            sessionId: sessionId, arg: kOptionToggleViewOnly)) {
+      return false;
+    }
+    ffiModel.setViewOnly(peerId, true);
+    return true;
+  }
+
+  Stream<EventToUI> _startViewOnlySession(String id) async* {
+    var enabled = false;
+    try {
+      enabled = await enableViewOnly(id);
+    } catch (error) {
+      debugPrint('Failed to enable view-only mode: ${error.runtimeType}');
+    }
+    if (closed) return;
+    if (enabled) {
+      // The initial login options read the native session's view-only setting.
+      yield* bind.sessionStart(sessionId: sessionId, id: id);
+    } else {
+      dialogManager.dismissAll();
+      showToast('无法开启观看模式');
+    }
+  }
+
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
   void start(
     String id, {
@@ -4135,6 +4176,7 @@ class FFI {
     int? display,
     List<int>? displays,
     String loginMethod = '',
+    bool startViewOnly = false,
   }) {
     closed = false;
     if (isMobile) mobileReset();
@@ -4217,7 +4259,9 @@ class FFI {
     // Though the stream is returned immediately, the stream may not be ready.
     // Any operations that depend on the stream should be carefully handled.
     late final Stream<EventToUI> stream;
-    if (isNewPeer || display == null || displays == null) {
+    if (startViewOnly && isNewPeer && connType == ConnType.defaultConn) {
+      stream = _startViewOnlySession(id);
+    } else if (isNewPeer || display == null || displays == null) {
       stream = bind.sessionStart(sessionId: sessionId, id: id);
     } else {
       // We have to put displays in `sessionStart()` to make sure the stream is ready

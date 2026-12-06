@@ -22,10 +22,14 @@ import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 
 class OnlineStatusWidget extends StatefulWidget {
-  const OnlineStatusWidget({Key? key, this.onSvcStatusChanged})
-      : super(key: key);
+  const OnlineStatusWidget({
+    Key? key,
+    this.onSvcStatusChanged,
+    this.compact = false,
+  }) : super(key: key);
 
   final VoidCallback? onSvcStatusChanged;
+  final bool compact;
 
   @override
   State<OnlineStatusWidget> createState() => _OnlineStatusWidgetState();
@@ -37,7 +41,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   final _svcIsUsingPublicServer = true.obs;
   Timer? _updateTimer;
 
-  double get em => 14.0;
+  double get em => widget.compact ? 11.0 : 14.0;
   double? get height => bind.isIncomingOnly() ? null : em * 3;
 
   void onUsePublicServerGuide() {
@@ -75,7 +79,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                   child: Text(translate("Start service"),
                       style: TextStyle(
                           decoration: TextDecoration.underline, fontSize: em)))
-              .marginOnly(left: em),
+              .marginOnly(left: widget.compact ? 5 : em),
         );
 
     setupServerWidget() => Flexible(
@@ -124,16 +128,30 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                         ? Color.fromARGB(255, 50, 190, 166)
                         : Color.fromARGB(255, 224, 79, 95)),
               ),
-            ).marginSymmetric(horizontal: em),
-            Container(
-              width: isIncomingOnly ? 226 : null,
-              child: _buildConnStatusMsg(),
-            ),
+            ).marginSymmetric(horizontal: widget.compact ? 5 : em),
+            if (widget.compact)
+              Flexible(child: _buildConnStatusMsg())
+            else
+              Container(
+                width: isIncomingOnly ? 226 : null,
+                child: _buildConnStatusMsg(),
+              ),
             // stop
             if (!isIncomingOnly) startServiceWidget(),
             // ready && public
             // No need to show the guide if is custom client.
-            if (!isIncomingOnly) setupServerWidget(),
+            if (!isIncomingOnly && !widget.compact) setupServerWidget(),
+            if (widget.compact &&
+                !_svcStopped.value &&
+                stateGlobal.svcStatus.value == SvcStatus.ready &&
+                _svcIsUsingPublicServer.value)
+              IconButton(
+                tooltip: translate('setup_server_tip'),
+                icon: const Icon(Icons.info_outline, size: 15),
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                padding: EdgeInsets.zero,
+                onPressed: onUsePublicServerGuide,
+              ),
           ],
         );
 
@@ -164,6 +182,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                   ? translate("not_ready_status")
                   : translate('Ready'),
       style: TextStyle(fontSize: em),
+      overflow: widget.compact ? TextOverflow.ellipsis : null,
     );
   }
 

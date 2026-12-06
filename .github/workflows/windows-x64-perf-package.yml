@@ -3,7 +3,9 @@ name: Windows x64 isolated 1440p test package
 on:
   push:
     branches: [ci/1440p-windows-package]
-    paths: [.github/workflows/windows-x64-perf-package.yml]
+    paths:
+      - .github/workflows/windows-x64-perf-package.yml
+      - flutter/lib/**
   workflow_dispatch:
 
 permissions:
@@ -36,10 +38,10 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
-      - name: Checkout exact performance baseline
+      - name: Checkout branch commit with macOS UI and performance baseline
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ env.SOURCE_SHA }}
+          ref: ${{ github.sha }}
           submodules: recursive
           persist-credentials: false
 
@@ -496,6 +498,22 @@ jobs:
         working-directory: flutter
         run: flutter pub get --enforce-lockfile
 
+      - name: Analyze modified macOS UI Dart files
+        working-directory: flutter
+        shell: pwsh
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings `
+            lib/desktop/pages/mac_home_shell.dart `
+            lib/desktop/pages/desktop_home_page.dart `
+            lib/desktop/pages/connection_page.dart `
+            lib/common.dart `
+            lib/desktop/widgets/remote_toolbar.dart `
+            lib/utils/multi_window_manager.dart `
+            lib/desktop/pages/remote_tab_page.dart `
+            lib/desktop/pages/remote_page.dart `
+            lib/models/model.dart
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter analyze failed on macOS UI files' }
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
@@ -542,7 +560,7 @@ jobs:
         shell: pwsh
         run: |
           $actual = (git rev-parse HEAD).Trim()
-          if ($actual -ne $env:SOURCE_SHA) { throw "Unexpected source commit $actual" }
+          if ($actual -ne $env:GITHUB_SHA) { throw "Unexpected commit $actual (expected $env:GITHUB_SHA)" }
           if (!(Test-Path ./rustdesk/rustdesk.exe) -or !(Test-Path ./rustdesk/flutter_windows.dll)) {
             throw 'The Windows executable or Flutter runtime is missing'
           }
@@ -559,12 +577,13 @@ jobs:
             throw 'The test executable created the installed app profile'
           }
           @(
+            "base_sha=$env:SOURCE_SHA"
             "source_sha=$actual"
             "workflow_sha=$env:GITHUB_SHA"
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
             'identity=RustDeskPerf'
-            'perf_patch=dxgi-inplace-recover-vram-amf-vbr-latency-stage-timing'
+            'perf_patch=mac-ui-v1+dxgi-inplace-recover-vram-amf-vbr-latency-stage-timing'
             "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
             "librustdesk_dll_sha256=$((Get-FileHash -LiteralPath (Join-Path $app.DirectoryName 'librustdesk.dll') -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
@@ -572,7 +591,7 @@ jobs:
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-isolated-perf-amf-v3
+          name: rustdesk-windows-x64-mac-ui-v1
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7

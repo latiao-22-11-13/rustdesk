@@ -103,6 +103,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           switchUuid: params['switch_uuid'],
           forceRelay: params['forceRelay'],
           isSharedPassword: params['isSharedPassword'],
+          startViewOnly: params['startViewOnly'] == true,
         ),
       ));
       _update_remote_count();
@@ -477,6 +478,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           switchUuid: switchUuid,
           forceRelay: args['forceRelay'],
           isSharedPassword: args['isSharedPassword'],
+          startViewOnly: args['startViewOnly'] == true,
         ),
       ));
     } else if (call.method == kWindowDisableGrabKeyboard) {
@@ -485,6 +487,16 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       tabController.clear();
     } else if (call.method == kWindowActionRebuild) {
       reloadCurrentWindow();
+    } else if (call.method == kWindowActivateViewOnly) {
+      final id = call.arguments as String;
+      final page = tabController.widget(id);
+      if (page is! RemotePage) return false;
+      if (!await page.enableViewOnly()) {
+        throw StateError('Unable to enable view-only mode');
+      }
+      final jumpOk = tabController.jumpToByKey(id);
+      if (jumpOk) windowOnTop(windowId());
+      return jumpOk;
     } else if (call.method == kWindowEventActiveSession) {
       final jumpOk = tabController.jumpToByKey(call.arguments);
       if (jumpOk) {
