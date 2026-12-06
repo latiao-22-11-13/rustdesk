@@ -129,7 +129,132 @@ jobs:
           Replace-Exact 'src/client/io_loop.rs' "        let mut custom_fps = custom_fps.unwrap_or(30);`n        if custom_fps < 5 || custom_fps > 120 {`n            custom_fps = 30;`n        }" "        let custom_fps = custom_fps.unwrap_or(30).clamp(5, 180);"
           Replace-Exact 'src/client/io_loop.rs' "        let mut limited_fps = if direct {`n            min_decode_fps * 9 / 10 // 30 got 27`n        } else {`n            min_decode_fps * 4 / 5 // 30 got 24`n        };" "        let mut limited_fps = if direct {`n            if max_queue_len <= 1 {`n                custom_fps`n            } else {`n                min_decode_fps`n            }`n        } else {`n            min_decode_fps * 4 / 5 // 30 got 24`n        };"
 
-          # 4) Vendor pinned hwcodec and apply AMD AMF ultralowlatency + speed preset for both VRAM and RAM encoders.
+          # 4) In-place DXGI_ERROR_ACCESS_LOST recovery (keep VRamEncoder alive instead of 170ms SWITCH teardown).
+          Replace-Exact 'libs/scrap/src/dxgi/mod.rs' "    frame_state: FrameState,`n    hdr: Option<hdr::HdrToSdr>,`n}" "    frame_state: FrameState,`n    hdr: Option<hdr::HdrToSdr>,`n    duplication_recovering: bool,`n}"
+          Replace-Exact 'libs/scrap/src/dxgi/mod.rs' "            frame_state: FrameState::Idle,`n            hdr: None,`n        })" "            frame_state: FrameState::Idle,`n            hdr: None,`n            duplication_recovering: false,`n        })"
+          $dxgiRecover = @'
+              unsafe fn recover_duplication_in_place(&mut self) -> io::Result<()> {
+                  if self.duplication_recovering || self.device.is_null() || self.duplication.is_null() {
+                      return Err(io::ErrorKind::ConnectionReset.into());
+                  }
+                  let removed_hr = (*self.device.0).GetDeviceRemovedReason();
+                  if removed_hr != S_OK {
+                      hbb_common::log::warn!("dxgi in-place recovery declined: device removed hr={:#x}", removed_hr as u32);
+                      return Err(io::ErrorKind::ConnectionReset.into());
+                  }
+                  let mut old_desc: DXGI_OUTDUPL_DESC = mem::zeroed();
+                  (*self.duplication.0).GetDesc(&mut old_desc);
+                  let mut fresh_out: DXGI_OUTPUT_DESC = mem::zeroed();
+                  let out_hr = (*self.display.inner.0).GetDesc(&mut fresh_out);
+                  if out_hr != S_OK
+                      || fresh_out.AttachedToDesktop != TRUE
+                      || fresh_out.Rotation != self.display.desc.Rotation
+                      || fresh_out.DesktopCoordinates.left != self.display.desc.DesktopCoordinates.left
+                      || fresh_out.DesktopCoordinates.top != self.display.desc.DesktopCoordinates.top
+                      || fresh_out.DesktopCoordinates.right != self.display.desc.DesktopCoordinates.right
+                      || fresh_out.DesktopCoordinates.bottom != self.display.desc.DesktopCoordinates.bottom
+                  {
+                      hbb_common::log::warn!("dxgi in-place recovery declined: output metadata changed hr={:#x}", out_hr as u32);
+                      return Err(io::ErrorKind::ConnectionReset.into());
+                  }
+
+                  self.surface = ComPtr(ptr::null_mut());
+                  self.texture = ComPtr(ptr::null_mut());
+                  let _ = self.release_frame();
+                  self.hdr = None;
+                  self.duplication = ComPtr(ptr::null_mut());
+
+                  let mut new_dupl = ptr::null_mut();
+                  let dup_hr = Self::duplicate_output(&self.display, self.device.0, &mut new_dupl);
+                  if dup_hr != S_OK || new_dupl.is_null() {
+                      hbb_common::log::warn!("dxgi in-place recovery duplicate_output failed hr={:#x}", dup_hr as u32);
+                      return Err(io::ErrorKind::ConnectionReset.into());
+                  }
+                  let new_dupl = ComPtr(new_dupl);
+                  let mut new_desc: DXGI_OUTDUPL_DESC = mem::zeroed();
+                  (*new_dupl.0).GetDesc(&mut new_desc);
+                  if new_desc.ModeDesc.Width != old_desc.ModeDesc.Width
+                      || new_desc.ModeDesc.Height != old_desc.ModeDesc.Height
+                      || new_desc.ModeDesc.Format != old_desc.ModeDesc.Format
+                      || new_desc.Rotation != old_desc.Rotation
+                  {
+                      hbb_common::log::warn!("dxgi in-place recovery declined: duplication desc mismatch");
+                      return Err(io::ErrorKind::ConnectionReset.into());
+                  }
+
+                  self.duplication = new_dupl;
+                  self.fastlane = new_desc.DesktopImageInSystemMemory == TRUE
+                      && new_desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+                  self.duplication_recovering = true;
+                  hbb_common::log::info!("dxgi access lost recovered in place (kept VRamEncoder)");
+                  Ok(())
+              }
+
+              fn get_pixelbuffer<'a>(&'a mut self, timeout: UINT) -> io::Result<&'a [u8]> {
+          '@
+          Replace-Exact 'libs/scrap/src/dxgi/mod.rs' "    fn get_pixelbuffer<'a>(&'a mut self, timeout: UINT) -> io::Result<&'a [u8]> {" ($dxgiRecover.Replace("`r`n", "`n"))
+          $pixOld = @'
+                              self.release_frame()?;
+                              let r = self.load_frame(timeout)?;
+          '@
+          $pixNew = @'
+                              if let Err(err) = self.release_frame() {
+                                  if err.kind() == io::ErrorKind::ConnectionReset {
+                                      self.recover_duplication_in_place()?;
+                                  } else {
+                                      return Err(err);
+                                  }
+                              }
+                              let r = match self.load_frame(timeout) {
+                                  Ok(frame) => frame,
+                                  Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
+                                      self.recover_duplication_in_place()?;
+                                      return Err(io::ErrorKind::WouldBlock.into());
+                                  }
+                                  Err(err) => return Err(err),
+                              };
+                              self.duplication_recovering = false;
+          '@
+          Replace-Exact 'libs/scrap/src/dxgi/mod.rs' ($pixOld.Replace("`r`n", "`n")) ($pixNew.Replace("`r`n", "`n"))
+          $texOld = @'
+                      self.release_frame()?;
+                      let mut frame = ptr::null_mut();
+                      #[allow(invalid_value)]
+                      let mut info = mem::MaybeUninit::uninit().assume_init();
+
+                      wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+          '@
+          $texNew = @'
+                      if let Err(err) = self.release_frame() {
+                          if err.kind() == io::ErrorKind::ConnectionReset {
+                              self.recover_duplication_in_place()?;
+                          } else {
+                              return Err(err);
+                          }
+                      }
+                      let mut frame = ptr::null_mut();
+                      #[allow(invalid_value)]
+                      let mut info = mem::MaybeUninit::uninit().assume_init();
+
+                      if let Err(err) = wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame)) {
+                          if err.kind() == io::ErrorKind::ConnectionReset {
+                              self.recover_duplication_in_place()?;
+                              match wrap_hresult((*self.duplication.0).AcquireNextFrame(0, &mut info, &mut frame)) {
+                                  Ok(()) => {}
+                                  Err(retry_err) if retry_err.kind() == io::ErrorKind::TimedOut => {
+                                      return Err(std::io::ErrorKind::WouldBlock.into());
+                                  }
+                                  Err(retry_err) => return Err(retry_err),
+                              }
+                          } else {
+                              return Err(err);
+                          }
+                      }
+          '@
+          Replace-Exact 'libs/scrap/src/dxgi/mod.rs' ($texOld.Replace("`r`n", "`n")) ($texNew.Replace("`r`n", "`n"))
+          Replace-Exact 'libs/scrap/src/dxgi/mod.rs' "            Ok((final_texture, rotation))`n        }`n    }" "            self.duplication_recovering = false;`n            Ok((final_texture, rotation))`n        }`n    }"
+
+          # 5) Vendor pinned hwcodec and apply AMD AMF ultralowlatency + speed + vbr_latency + stage timing.
           git clone https://github.com/rustdesk-org/hwcodec.git vendor/hwcodec
           git -C vendor/hwcodec checkout ec38ebaf2454269d4c5668a57e3813c6e5541be7
           git -C vendor/hwcodec submodule update --init --recursive
@@ -148,29 +273,192 @@ jobs:
                 return false;
               }
               int ull_ret = av_opt_set(priv_data, "usage", "ultralowlatency", 0);
-              if (ull_ret < 0) {
-                LOG_WARN(std::string("amf set opt usage ultralowlatency failed, ret = ") + av_err2str(ull_ret));
-              }
               int spd_ret = av_opt_set(priv_data, "quality", "speed", 0);
-              if (spd_ret < 0) {
-                LOG_WARN(std::string("amf set opt quality speed failed, ret = ") + av_err2str(spd_ret));
-              }
               int pa_ret = av_opt_set_int(priv_data, "preanalysis", 0, 0);
-              if (pa_ret < 0) {
-                LOG_WARN(std::string("amf set opt preanalysis 0 failed, ret = ") + av_err2str(pa_ret));
-              }
               int vbaq_ret = av_opt_set_int(priv_data, "vbaq", 0, 0);
-              if (vbaq_ret < 0) {
-                LOG_WARN(std::string("amf set opt vbaq 0 failed, ret = ") + av_err2str(vbaq_ret));
-              }
+              int filler_ret = av_opt_set_int(priv_data, "filler_data", 0, 0);
+              int hrd_ret = av_opt_set_int(priv_data, "enforce_hrd", 0, 0);
+              int lat_ret = av_opt_set_int(priv_data, "latency", 1, 0);
+              int qpel_ret = av_opt_set_int(priv_data, "me_quarter_pel", 0, 0);
+              const char *skip_opt = (name.find("hevc") != std::string::npos) ? "skip_frame" : "frame_skipping";
+              int skip_ret = av_opt_set_int(priv_data, skip_opt, 0, 0);
               LOG_INFO(std::string("amf low-latency profile applied for ") + name +
                        " usage_ull=" + std::to_string(ull_ret >= 0) +
                        " quality_speed=" + std::to_string(spd_ret >= 0) +
                        " preanalysis_off=" + std::to_string(pa_ret >= 0) +
-                       " vbaq_off=" + std::to_string(vbaq_ret >= 0));
+                       " vbaq_off=" + std::to_string(vbaq_ret >= 0) +
+                       " filler_off=" + std::to_string(filler_ret >= 0) +
+                       " hrd_off=" + std::to_string(hrd_ret >= 0) +
+                       " latency=" + std::to_string(lat_ret >= 0) +
+                       " qpel_off=" + std::to_string(qpel_ret >= 0) +
+                       " skip_off=" + std::to_string(skip_ret >= 0));
             }
           '@
           Replace-Exact 'vendor/hwcodec/cpp/common/util.cpp' ($amfOld.Replace("`r`n", "`n")) ($amfNew.Replace("`r`n", "`n"))
+          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' '#include <memory>' "#include <chrono>`n#include <memory>"
+          $vramFieldsOld = @'
+            const int align_ = 0;
+            const bool full_range_ = false;
+            const bool bt709_ = false;
+          '@
+          $vramFieldsNew = @'
+            const int align_ = 0;
+            const bool full_range_ = false;
+            const bool bt709_ = false;
+            std::chrono::steady_clock::time_point amf_stat_start_ = std::chrono::steady_clock::now();
+            uint64_t amf_calls_ = 0;
+            uint64_t amf_packets_ = 0;
+            uint64_t amf_no_output_ = 0;
+            uint64_t amf_conv_us_ = 0;
+            uint64_t amf_send_us_ = 0;
+            uint64_t amf_recv_first_us_ = 0;
+            uint64_t amf_recv_first_cnt_ = 0;
+            uint64_t amf_recv_tail_us_ = 0;
+            uint64_t amf_recv_tail_cnt_ = 0;
+          '@
+          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' ($vramFieldsOld.Replace("`r`n", "`n")) ($vramFieldsNew.Replace("`r`n", "`n"))
+          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' '    util_encode::set_rate_control(c_, encoder_->name_, RC_CBR, -1);' '    util_encode::set_rate_control(c_, encoder_->name_, encoder_->driver_ == EncoderDriver::AMF ? RC_VBR : RC_CBR, -1);'
+          $vramEncOld = @'
+            int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms) {
+              repeat_ready_ = false;
+              if (!texture || !convert(texture))
+                return -1;
+
+              int result = do_encode(callback, obj, ms);
+              repeat_ready_ = result == 0;
+              return result;
+            }
+          '@
+          $vramEncNew = @'
+            int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms) {
+              repeat_ready_ = false;
+              auto t0 = std::chrono::steady_clock::now();
+              if (!texture || !convert(texture))
+                return -1;
+              auto t1 = std::chrono::steady_clock::now();
+              uint64_t conv_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+
+              int result = do_encode(callback, obj, ms, true, conv_us);
+              repeat_ready_ = result == 0;
+              return result;
+            }
+          '@
+          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' ($vramEncOld.Replace("`r`n", "`n")) ($vramEncNew.Replace("`r`n", "`n"))
+          $doEncOld = @'
+            int do_encode(EncodeCallback callback, const void *obj, int64_t ms) {
+              int ret;
+              bool encoded = false;
+              frame_->pts = ms;
+              if ((ret = avcodec_send_frame(c_, frame_)) < 0) {
+                LOG_ERROR(std::string("avcodec_send_frame failed, ret = ") + av_err2str(ret));
+                return ret;
+              }
+
+              auto start = util::now();
+              while (ret >= 0 && util::elapsed_ms(start) < ENCODE_TIMEOUT_MS) {
+                if ((ret = avcodec_receive_packet(c_, pkt_)) < 0) {
+                  if (ret != AVERROR(EAGAIN)) {
+                    LOG_ERROR(std::string("avcodec_receive_packet failed, ret = ") + av_err2str(ret));
+                  }
+                  goto _exit;
+                }
+                if (!pkt_->data || !pkt_->size) {
+                  LOG_ERROR(std::string("avcodec_receive_packet failed, pkt size is 0"));
+                  goto _exit;
+                }
+                encoded = true;
+                if (callback)
+                  callback(pkt_->data, pkt_->size, pkt_->flags & AV_PKT_FLAG_KEY, obj,
+                           pkt_->pts);
+              }
+            _exit:
+              av_packet_unref(pkt_);
+              return encoded ? 0 : -1;
+            }
+          '@
+          $doEncNew = @'
+            int do_encode(EncodeCallback callback, const void *obj, int64_t ms, bool record_amf_stats = false, uint64_t conv_us = 0) {
+              int ret;
+              bool encoded = false;
+              frame_->pts = ms;
+              auto ts0 = std::chrono::steady_clock::now();
+              if ((ret = avcodec_send_frame(c_, frame_)) < 0) {
+                LOG_ERROR(std::string("avcodec_send_frame failed, ret = ") + av_err2str(ret));
+                return ret;
+              }
+              auto ts1 = std::chrono::steady_clock::now();
+              uint64_t send_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(ts1 - ts0).count();
+              uint64_t recv_first_us = 0;
+              uint64_t recv_tail_us = 0;
+              bool got_first = false;
+              uint64_t pkts_this_call = 0;
+
+              auto start = util::now();
+              while (ret >= 0 && util::elapsed_ms(start) < ENCODE_TIMEOUT_MS) {
+                auto tr0 = std::chrono::steady_clock::now();
+                ret = avcodec_receive_packet(c_, pkt_);
+                auto tr1 = std::chrono::steady_clock::now();
+                uint64_t r_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(tr1 - tr0).count();
+                if (!got_first) {
+                  recv_first_us += r_us;
+                } else {
+                  recv_tail_us += r_us;
+                }
+                if (ret < 0) {
+                  if (ret != AVERROR(EAGAIN)) {
+                    LOG_ERROR(std::string("avcodec_receive_packet failed, ret = ") + av_err2str(ret));
+                  }
+                  goto _exit;
+                }
+                if (!pkt_->data || !pkt_->size) {
+                  LOG_ERROR(std::string("avcodec_receive_packet failed, pkt size is 0"));
+                  goto _exit;
+                }
+                encoded = true;
+                got_first = true;
+                pkts_this_call++;
+                if (callback)
+                  callback(pkt_->data, pkt_->size, pkt_->flags & AV_PKT_FLAG_KEY, obj,
+                           pkt_->pts);
+              }
+            _exit:
+              av_packet_unref(pkt_);
+              if (record_amf_stats && encoder_ && encoder_->driver_ == EncoderDriver::AMF) {
+                amf_calls_++;
+                amf_conv_us_ += conv_us;
+                amf_send_us_ += send_us;
+                amf_packets_ += pkts_this_call;
+                if (got_first) {
+                  amf_recv_first_us_ += recv_first_us;
+                  amf_recv_first_cnt_++;
+                  amf_recv_tail_us_ += recv_tail_us;
+                  amf_recv_tail_cnt_++;
+                } else {
+                  amf_no_output_++;
+                }
+                auto now_tp = std::chrono::steady_clock::now();
+                auto win_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - amf_stat_start_).count();
+                if (win_ms >= 1000 && amf_calls_ > 0) {
+                  LOG_INFO(std::string("amf_stage codec=") + encoder_->name_ +
+                           " luid=" + std::to_string(luid_) +
+                           " calls=" + std::to_string(amf_calls_) +
+                           " packets=" + std::to_string(amf_packets_) +
+                           " no_output=" + std::to_string(amf_no_output_) +
+                           " conv_mean_us=" + std::to_string(amf_conv_us_ / amf_calls_) +
+                           " send_mean_us=" + std::to_string(amf_send_us_ / amf_calls_) +
+                           " recv_first_mean_us=" + std::to_string(amf_recv_first_cnt_ ? (amf_recv_first_us_ / amf_recv_first_cnt_) : 0) +
+                           " recv_tail_mean_us=" + std::to_string(amf_recv_tail_cnt_ ? (amf_recv_tail_us_ / amf_recv_tail_cnt_) : 0));
+                  amf_stat_start_ = now_tp;
+                  amf_calls_ = 0; amf_packets_ = 0; amf_no_output_ = 0;
+                  amf_conv_us_ = 0; amf_send_us_ = 0;
+                  amf_recv_first_us_ = 0; amf_recv_first_cnt_ = 0;
+                  amf_recv_tail_us_ = 0; amf_recv_tail_cnt_ = 0;
+                }
+              }
+              return encoded ? 0 : -1;
+            }
+          '@
+          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' ($doEncOld.Replace("`r`n", "`n")) ($doEncNew.Replace("`r`n", "`n"))
           $cargoPatch = "`n[patch.`"https://github.com/rustdesk-org/hwcodec`"]`nhwcodec = { path = `"vendor/hwcodec`" }`n"
           [IO.File]::AppendAllText((Resolve-Path -LiteralPath 'Cargo.toml').Path, $cargoPatch)
 
@@ -276,14 +564,15 @@ jobs:
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
             'identity=RustDeskPerf'
-            'perf_patch=dxgi-vram-amf-ull-hires-timer-fps180'
+            'perf_patch=dxgi-inplace-recover-vram-amf-vbr-latency-stage-timing'
             "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
+            "librustdesk_dll_sha256=$((Get-FileHash -LiteralPath (Join-Path $app.DirectoryName 'librustdesk.dll') -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
 
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-isolated-perf-amf-v2
+          name: rustdesk-windows-x64-isolated-perf-amf-v3
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7
