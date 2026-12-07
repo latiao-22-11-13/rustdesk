@@ -674,10 +674,11 @@ impl Client {
             return result.map(|(winner, _)| winner);
         }
         let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
+        let res = match select_ok(connect_futures).await {
             Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
             Err(e) => Err(e),
-        }
+        };
+        res
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {

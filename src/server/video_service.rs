@@ -698,7 +698,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         && codec_format == CodecFormat::H264
         && matches!(&encoder_cfg, EncoderCfg::VRAM(cfg) if matches!(cfg.feature.vendor, scrap::vram::Driver::AMF));
     #[cfg(all(windows, feature = "vram"))]
-    let mut prefetched = None;
+    let mut prefetched: Option<std::io::Result<(*mut std::ffi::c_void, usize)>> = None;
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {
@@ -828,7 +828,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let capture_started = perf.as_ref().map(|_| Instant::now());
         #[cfg(all(windows, feature = "vram"))]
-        let capture = match prefetched.take() {
+        let capture: std::io::Result<scrap::Frame<'_>> = match prefetched.take() {
             Some(result) => result.map(scrap::Frame::Texture),
             None => c.frame(spf),
         };
@@ -887,10 +887,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
 
                     let prepare_started = capture_time.map(|_| Instant::now());
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    static_refresh.on_frame(&frame);
-                    let prepare_time = prepare_started.map(|started| started.elapsed());
-                    let encode_started = capture_time.map(|_| Instant::now());
                     macro_rules! encode_captured {
                         ($input:expr) => {
                             handle_one_frame(
@@ -909,12 +905,15 @@ fn run(vs: VideoService) -> ResultType<()> {
                             )?
                         };
                     }
-                    let result = match frame {
+                    let (prepare_time, encode_started, result) = match frame {
                         #[cfg(all(windows, feature = "vram"))]
-                        EncodeInput::Texture(texture) if amf_overlap => {
-                            // hwcodec calls this only after converting the current capture
-                            // into its own NV12 input. Keep any next texture held by DXGI
-                            // until the next iteration consumes it.
+                        scrap::Frame::Texture(texture) if amf_overlap => {
+                            static_refresh.on_frame(&EncodeInput::Texture(texture));
+                            let prepare_time = prepare_started.map(|started| started.elapsed());
+                            let encode_started = capture_time.map(|_| Instant::now());
+                            // `frame` is destructured into a Copy raw texture handle so the
+                            // `&mut c` borrow from `c.frame(spf)` has ended before `capture_next`
+                            // acquires the next DXGI texture during AMF's async encode wait.
                             let mut capture_next = || {
                                 let poll_interval = Duration::from_millis(1);
                                 if prefetched.is_some() {
@@ -934,12 +933,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 }
                                 true
                             };
-                            encode_captured!(EncodeInput::TextureWithPrefetch(
+                            let result = encode_captured!(EncodeInput::TextureWithPrefetch(
                                 texture,
                                 &mut capture_next,
-                            ))
+                            ));
+                            (prepare_time, encode_started, result)
                         }
-                        frame => encode_captured!(frame),
+                        frame => {
+                            let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                            static_refresh.on_frame(&frame);
+                            let prepare_time = prepare_started.map(|started| started.elapsed());
+                            let encode_started = capture_time.map(|_| Instant::now());
+                            let result = encode_captured!(frame);
+                            (prepare_time, encode_started, result)
+                        }
                     };
                     if let (Some(perf), Some(capture), Some(prepare), Some(encode)) =
                         (perf.as_mut(), capture_time, prepare_time, encode_started)
