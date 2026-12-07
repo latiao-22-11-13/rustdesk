@@ -19,6 +19,7 @@ use std::{
     ops::Deref,
     str::FromStr,
     sync::{
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
         Arc, Mutex, RwLock,
     },
@@ -63,7 +64,7 @@ use hbb_common::{
         net::UdpSocket,
         sync::{
             mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceiver},
-            oneshot,
+            oneshot, watch,
         },
         time::{interval, Duration, Instant},
     },
@@ -214,28 +215,80 @@ impl Drop for OffererGuard {
     }
 }
 
-/// Race WebRTC against the other transports, preferring P2P: `select_ok` would always pick the
-/// relay, whose TCP connect beats ICE + DTLS + SCTP by an order of magnitude. An `is_p2p` result
-/// wins outright; a relayed one — from either side, since `webrtc_fut` is a whole punch attempt
-/// that can also end in a relay — is held for `window_ms` to give the other side a chance.
+#[derive(Clone, Copy, Default)]
+struct DirectRaceMilestones {
+    answer_applied: Option<Instant>,
+    webrtc_unavailable: bool,
+}
+
+struct DirectRaceClock {
+    milestones: watch::Sender<DirectRaceMilestones>,
+    window_ms: u64,
+}
+
+impl DirectRaceClock {
+    const SIGNALING_BUDGET: Duration = Duration::from_millis(2500);
+
+    fn new(window_ms: u64) -> Self {
+        Self {
+            milestones: watch::channel(DirectRaceMilestones::default()).0,
+            window_ms,
+        }
+    }
+
+    fn mark_answer_applied(&self) {
+        self.milestones.send_modify(|state| {
+            state.answer_applied.get_or_insert_with(Instant::now);
+        });
+    }
+
+    // Call only when the preferred leg has no remaining direct attempt before its relay.
+    fn mark_webrtc_unavailable(&self) {
+        self.milestones
+            .send_modify(|state| state.webrtc_unavailable = true);
+    }
+}
+
+/// Race WebRTC against the other transports, preferring P2P. Park a relay while a
+/// direct result can still win. On the signaling path, start the grace window at the SDP answer.
 ///
 /// `others` must be non-empty (`select_ok` requires it).
 async fn race_transports_prefer_webrtc<'a, T: 'a>(
     webrtc_fut: BoxFuture<'a, ResultType<T>>,
     others: Vec<BoxFuture<'a, ResultType<T>>>,
     window_ms: u64,
+    clock: Option<&DirectRaceClock>,
     is_p2p: impl Fn(&T) -> bool,
-) -> ResultType<T> {
+) -> ResultType<(T, &'static str)> {
     let mut webrtc_fut = Some(webrtc_fut);
     let mut others_fut = Some(select_ok(others));
-    let mut held: Option<T> = None;
+    let mut held: Option<(T, Instant)> = None;
     let mut webrtc_err: Option<hbb_common::anyhow::Error> = None;
     let mut others_err: Option<hbb_common::anyhow::Error> = None;
-    let window = tokio::time::sleep(Duration::from_millis(window_ms));
-    tokio::pin!(window);
-    let mut window_started = false;
+    let mut milestones = clock.map(|clock| clock.milestones.subscribe());
     loop {
+        let state = milestones
+            .as_mut()
+            .map(|rx| *rx.borrow_and_update())
+            .unwrap_or_default();
+        let window = Duration::from_millis(window_ms);
+        let deadline = held.as_ref().map(|(_, parked)| {
+            if state.webrtc_unavailable && others_fut.is_none() {
+                return (Some(Instant::now()), "webrtc_unavailable");
+            }
+            if milestones.is_some() && webrtc_fut.is_some() {
+                return match state.answer_applied {
+                    Some(answer) => (answer.checked_add(window), "post_answer_timeout"),
+                    None => (
+                        parked.checked_add(DirectRaceClock::SIGNALING_BUDGET),
+                        "signaling_timeout",
+                    ),
+                };
+            }
+            (parked.checked_add(window), "relay_grace_timeout")
+        });
         tokio::select! {
+            biased;
             res = async {
                 match webrtc_fut.as_mut() {
                     Some(fut) => fut.await,
@@ -246,26 +299,23 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                 match res {
                     // A direct connection is the outcome this race exists to protect: commit it
                     // outright, and a held relay conn just drops.
-                    Ok(conn) if is_p2p(&conn) || others_fut.is_none() => return Ok(conn),
+                    Ok(conn) if is_p2p(&conn) => return Ok((conn, "direct_ready")),
+                    Ok(conn) if others_fut.is_none() => return Ok((conn, "preferred_relay")),
                     // `webrtc_fut` is a whole punch attempt, not just the WebRTC connect, so it
                     // can end in a relay of its own. Committing that immediately would preempt a
                     // direct punch still in flight on the other branch — the exact inversion this
                     // function exists to prevent — so hold it on the same terms as any relay.
                     Ok(conn) => {
                         if held.is_none() {
-                            held = Some(conn);
-                            window.as_mut().reset(
-                                Instant::now() + Duration::from_millis(window_ms),
-                            );
-                            window_started = true;
+                            held = Some((conn, Instant::now()));
                         }
                     }
                     Err(e) => {
                         // Commit a held relay only when nothing direct is still racing; otherwise
                         // keep it and let the survivor (or the window) decide.
                         if others_fut.is_none() {
-                            if let Some(conn) = held.take() {
-                                return Ok(conn);
+                            if let Some((conn, _)) = held.take() {
+                                return Ok((conn, "preferred_failed"));
                             }
                         }
                         match others_err.take() {
@@ -292,20 +342,16 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                 match res {
                     Ok((conn, unfinished)) => {
                         if is_p2p(&conn) {
-                            return Ok(conn);
+                            return Ok((conn, "direct_ready"));
                         }
                         // Relayed: commit now only if nothing direct can still arrive. If a
                         // direct attempt is still in flight (here or in `unfinished`), hold it
                         // and keep racing for the preference window instead of discarding them.
                         if webrtc_fut.is_none() && unfinished.is_empty() {
-                            return Ok(conn);
+                            return Ok((conn, "direct_exhausted"));
                         }
                         if held.is_none() {
-                            held = Some(conn);
-                            window.as_mut().reset(
-                                Instant::now() + Duration::from_millis(window_ms),
-                            );
-                            window_started = true;
+                            held = Some((conn, Instant::now()));
                         }
                         if !unfinished.is_empty() {
                             others_fut = Some(select_ok(unfinished));
@@ -315,25 +361,37 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                         // Nothing more can win, but a parked relay is still a valid outcome — take
                         // it before failing the connection.
                         Some(we) => match held.take() {
-                            Some(conn) => return Ok(conn),
+                            Some((conn, _)) => return Ok((conn, "direct_exhausted")),
                             None => {
                                 log::warn!("WebRTC leg also failed: {}", we);
                                 return Err(e);
                             }
                         },
                         None if webrtc_fut.is_none() => match held.take() {
-                            Some(conn) => return Ok(conn),
+                            Some((conn, _)) => return Ok((conn, "fallback_failed")),
                             None => return Err(e),
                         },
                         None => others_err = Some(e),
                     },
                 }
             }
-            _ = &mut window, if window_started => {
-                if let Some(conn) = held.take() {
-                    return Ok(conn);
+            _ = async {
+                if let Some(rx) = milestones.as_mut() {
+                    let _ = rx.changed().await;
                 }
-                window_started = false;
+            }, if milestones.is_some() && webrtc_fut.is_some() => {}
+            reason = async {
+                match deadline {
+                    Some((Some(deadline), reason)) => {
+                        tokio::time::sleep_until(deadline).await;
+                        reason
+                    }
+                    _ => std::future::pending().await,
+                }
+            }, if deadline.is_some() => {
+                if let Some((conn, _)) = held.take() {
+                    return Ok((conn, reason));
+                }
             }
         }
     }
@@ -540,6 +598,9 @@ impl Client {
             None
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
+        let direct_race =
+            has_webrtc_offerer.then(|| DirectRaceClock::new(Self::relay_fallback_delay_ms()));
+        let race_started = Instant::now();
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
@@ -550,6 +611,7 @@ impl Client {
             Some(stop_udp_tx),
             ipv6,
             webrtc_offerer,
+            direct_race.as_ref(),
             rendezvous_server.clone(),
             servers.clone(),
             contained,
@@ -578,19 +640,38 @@ impl Client {
             None,
             None,
             None,
+            None,
             rendezvous_server,
             servers,
             contained,
         )
         .boxed();
-        if has_webrtc_offerer {
-            return race_transports_prefer_webrtc(
+        if let Some(clock) = direct_race.as_ref() {
+            let result = race_transports_prefer_webrtc(
                 preferred_fut,
                 vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
+                clock.window_ms,
+                Some(clock),
                 |result| result.0 .1,
             )
             .await;
+            let (direct, transport, reason) = match &result {
+                Ok((winner, reason)) => (winner.0 .1, winner.0 .4, *reason),
+                Err(_) => (false, "none", "all_legs_failed"),
+            };
+            let post_answer_ms = clock.milestones.borrow().answer_applied.map_or_else(
+                || "-".to_owned(),
+                |answer| answer.elapsed().as_millis().to_string(),
+            );
+            log::info!(
+                "[direct_race] selected_direct={} transport={} elapsed_ms={} post_answer_ms={} reason={}",
+                direct,
+                transport,
+                race_started.elapsed().as_millis(),
+                post_answer_ms,
+                reason,
+            );
+            return result.map(|(winner, _)| winner);
         }
         let connect_futures = vec![preferred_fut, fallback_fut];
         match select_ok(connect_futures).await {
@@ -804,6 +885,7 @@ impl Client {
         stop_udp_tx: Option<oneshot::Sender<()>>,
         mut ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
         webrtc_offerer: Option<WebRTCStream>,
+        direct_race: Option<&DirectRaceClock>,
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
@@ -1057,16 +1139,30 @@ impl Client {
                             rr.relay_server
                         );
                         start = Instant::now();
+                        // Relay creation can still be pending after both direct candidates fail.
+                        let pending_direct = AtomicUsize::new(0);
+                        let finish_direct_attempt = || {
+                            if pending_direct.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                if let Some(clock) = direct_race {
+                                    clock.mark_webrtc_unavailable();
+                                }
+                            }
+                        };
                         let mut connect_futures = Vec::new();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
                                 if s.connect(addr).await.is_ok() {
+                                    pending_direct.fetch_add(1, Ordering::Relaxed);
                                     connect_futures.push(
                                         async move {
-                                            let (conn, kcp, typ) =
-                                                udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
-                                            Ok((conn, kcp, typ, true))
+                                            match udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await {
+                                                Ok((conn, kcp, typ)) => Ok((conn, kcp, typ, true)),
+                                                Err(err) => {
+                                                    finish_direct_attempt();
+                                                    Err(err)
+                                                }
+                                            }
                                         }
                                         .boxed(),
                                     );
@@ -1088,6 +1184,9 @@ impl Client {
                                         log::warn!("failed to set WebRTC relay answer: {}", err);
                                         false
                                     } else {
+                                        if let Some(clock) = direct_race {
+                                            clock.mark_answer_applied();
+                                        }
                                         for candidate in pending_webrtc_ice.drain(..) {
                                             if let Err(err) =
                                                 webrtc.add_remote_ice_candidate(&candidate).await
@@ -1122,6 +1221,11 @@ impl Client {
                         // An offerer not adopted into the relay race (empty answer) is closed by
                         // the guard's drop here.
                         drop(webrtc_offerer.take());
+                        if webrtc_for_connect.is_none() && connect_futures.is_empty() {
+                            if let Some(clock) = direct_race {
+                                clock.mark_webrtc_unavailable();
+                            }
+                        }
                         // Keep relay_server for a WebRTC secure-failure fallback: request_relay
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
@@ -1154,14 +1258,28 @@ impl Client {
                         let race_result = if let Some(webrtc) = webrtc_for_connect {
                             webrtc_guard = Some(OffererGuard::new(webrtc.clone()));
                             let mut raced = webrtc;
+                            let window_ms = direct_race
+                                .map_or_else(Self::relay_fallback_delay_ms, |clock| clock.window_ms);
+                            let webrtc_timeout = if interface.is_policy_relay() {
+                                CONNECT_TIMEOUT
+                            } else {
+                                CONNECT_TIMEOUT.max(window_ms)
+                            };
+                            pending_direct.fetch_add(1, Ordering::Relaxed);
                             let webrtc_fut = async move {
-                                raced.wait_connected(CONNECT_TIMEOUT).await?;
+                                if let Err(err) = raced.wait_connected(webrtc_timeout).await {
+                                    finish_direct_attempt();
+                                    return Err(err);
+                                }
                                 // Resolve relayed-ness here, not from the label: WebRTC is only a
                                 // P2P path when ICE nominated a non-TURN pair, and the race has to
                                 // know which it got. Committing a TURN pair as if it were direct
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
+                                if relayed {
+                                    finish_direct_attempt();
+                                }
                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                             }
                             .boxed();
@@ -1180,10 +1298,12 @@ impl Client {
                                 race_transports_prefer_webrtc(
                                     webrtc_fut,
                                     connect_futures,
-                                    Self::relay_fallback_delay_ms(),
+                                    window_ms,
+                                    direct_race,
                                     |result| result.3,
                                 )
                                 .await
+                                .map(|(conn, _)| conn)
                             }
                         } else {
                             // Run all connection attempts concurrently, take the first success.
@@ -1195,6 +1315,11 @@ impl Client {
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
                         let (mut conn, kcp, mut typ, mut direct) = race_result?;
+                        if !direct {
+                            if let Some(clock) = direct_race {
+                                clock.mark_webrtc_unavailable();
+                            }
+                        }
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
                         let pk = match Self::secure_connection(
@@ -1217,6 +1342,9 @@ impl Client {
                                     e
                                 );
                                 drop(webrtc_guard.take());
+                                if let Some(clock) = direct_race {
+                                    clock.mark_webrtc_unavailable();
+                                }
                                 let mut relay_conn = Self::request_relay(
                                     &peer,
                                     relay_server_rr,
@@ -1309,6 +1437,9 @@ impl Client {
                         log::warn!("failed to set WebRTC answer: {}", err);
                         false
                     } else {
+                        if let Some(clock) = direct_race {
+                            clock.mark_answer_applied();
+                        }
                         for candidate in pending_webrtc_ice.drain(..) {
                             if let Err(err) = webrtc.add_remote_ice_candidate(&candidate).await {
                                 log::warn!("failed to add buffered WebRTC ICE candidate: {}", err);
@@ -1386,6 +1517,7 @@ impl Client {
                 ipv6.0,
                 webrtc_for_connect,
                 webrtc_bridge_stop,
+                direct_race,
                 allow_tcp_punch,
                 &punch_type,
             )
@@ -1415,6 +1547,7 @@ impl Client {
         udp_socket_v6: Option<Arc<UdpSocket>>,
         webrtc_offerer: Option<WebRTCStream>,
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
+        direct_race: Option<&DirectRaceClock>,
         allow_tcp_punch: bool,
         punch_type: &str,
     ) -> ResultType<(
@@ -1498,6 +1631,8 @@ impl Client {
         }
         // Race a clone of the offerer; the guard retains its own clone so a losing/cancelled race
         // still closes the pc (select_ok drops the future's clone without closing).
+        let window_ms =
+            direct_race.map_or_else(Self::relay_fallback_delay_ms, |clock| clock.window_ms);
         let webrtc_fut = webrtc_guard
             .as_ref()
             .and_then(|g| g.stream())
@@ -1508,7 +1643,7 @@ impl Client {
                 // so a viable P2P path is not abandoned before it can complete; TCP/UDP keep the
                 // tighter timeout, so a working direct connection still wins immediately, and the
                 // relay fallback only waits the extra time when direct attempts all failed.
-                let webrtc_timeout = connect_timeout.max(Self::relay_fallback_delay_ms());
+                let webrtc_timeout = connect_timeout.max(window_ms);
                 async move {
                     raced.wait_connected(webrtc_timeout).await?;
                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
@@ -1523,13 +1658,9 @@ impl Client {
         // kind is present.
         let direct_result = match (webrtc_fut, direct_futures.is_empty()) {
             (Some(webrtc_fut), false) => {
-                race_transports_prefer_webrtc(
-                    webrtc_fut,
-                    direct_futures,
-                    Self::relay_fallback_delay_ms(),
-                    |r| r.3,
-                )
-                .await
+                race_transports_prefer_webrtc(webrtc_fut, direct_futures, window_ms, None, |r| r.3)
+                    .await
+                    .map(|(conn, _)| conn)
             }
             (Some(webrtc_fut), true) => webrtc_fut.await,
             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
@@ -1539,6 +1670,11 @@ impl Client {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
         };
+        if !direct {
+            if let Some(clock) = direct_race {
+                clock.mark_webrtc_unavailable();
+            }
+        }
         if let Some(stop) = webrtc_bridge_stop {
             let _ = stop.send(());
         }
@@ -1589,6 +1725,9 @@ impl Client {
                 // first so the bad pc is closed promptly.
                 log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
                 drop(webrtc_guard.take());
+                if let Some(clock) = direct_race {
+                    clock.mark_webrtc_unavailable();
+                }
                 match Self::request_relay(
                     peer_id,
                     relay_server.to_owned(),
@@ -5595,7 +5734,7 @@ async fn udp_nat_connect(
 
 #[cfg(test)]
 mod webrtc_race_tests {
-    use super::race_transports_prefer_webrtc;
+    use super::{race_transports_prefer_webrtc as race_with_clock, DirectRaceClock};
     use hbb_common::{
         anyhow::anyhow,
         futures::future::{BoxFuture, FutureExt},
@@ -5603,6 +5742,17 @@ mod webrtc_race_tests {
         tokio::time::{sleep, Duration, Instant},
         ResultType,
     };
+
+    async fn race_transports_prefer_webrtc<'a, T: 'a>(
+        preferred: BoxFuture<'a, ResultType<T>>,
+        others: Vec<BoxFuture<'a, ResultType<T>>>,
+        window_ms: u64,
+        is_p2p: impl Fn(&T) -> bool,
+    ) -> ResultType<T> {
+        race_with_clock(preferred, others, window_ms, None, is_p2p)
+            .await
+            .map(|(conn, _)| conn)
+    }
 
     fn ok_after(ms: u64, tag: &'static str) -> BoxFuture<'static, ResultType<&'static str>> {
         async move {
@@ -5621,6 +5771,90 @@ mod webrtc_race_tests {
     }
 
     const NOT_P2P: fn(&&'static str) -> bool = |_| false;
+
+    #[tokio::test(start_paused = true)]
+    async fn webrtc_gets_a_full_grace_window_after_the_answer() {
+        let clock = DirectRaceClock::new(4000);
+        let start = Instant::now();
+        let preferred = async {
+            sleep(Duration::from_millis(1100)).await;
+            clock.mark_answer_applied();
+            tokio::time::sleep_until(start + Duration::from_millis(4700)).await;
+            Ok("webrtc")
+        };
+        let got = race_with_clock(
+            preferred.boxed(),
+            vec![ok_after(100, "relay")],
+            clock.window_ms,
+            Some(&clock),
+            |tag| *tag == "webrtc",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, ("webrtc", "direct_ready"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_answer_releases_the_parked_relay() {
+        let clock = DirectRaceClock::new(4000);
+        let start = Instant::now();
+        let preferred = async {
+            sleep(Duration::from_millis(1100)).await;
+            clock.mark_webrtc_unavailable();
+            std::future::pending().await
+        };
+        let got = race_with_clock(
+            preferred.boxed(),
+            vec![ok_after(100, "relay")],
+            clock.window_ms,
+            Some(&clock),
+            NOT_P2P,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, ("relay", "webrtc_unavailable"));
+        assert!(start.elapsed() < Duration::from_millis(1200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preferred_failure_after_answer_releases_the_parked_relay() {
+        let clock = DirectRaceClock::new(4000);
+        let start = Instant::now();
+        let preferred = async {
+            sleep(Duration::from_millis(200)).await;
+            clock.mark_answer_applied();
+            sleep(Duration::from_millis(1000)).await;
+            Err(anyhow!("UDP blocked"))
+        };
+        let got = race_with_clock(
+            preferred.boxed(),
+            vec![ok_after(100, "relay")],
+            clock.window_ms,
+            Some(&clock),
+            NOT_P2P,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, ("relay", "preferred_failed"));
+        assert!(start.elapsed() < Duration::from_millis(1300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_tcp_wins_during_signaling() {
+        let clock = DirectRaceClock::new(4000);
+        let start = Instant::now();
+        let got = race_with_clock(
+            ok_after(60_000, "webrtc"),
+            vec![ok_after(100, "tcp")],
+            clock.window_ms,
+            Some(&clock),
+            |tag| *tag == "tcp",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, ("tcp", "direct_ready"));
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
 
     // A direct result must win even when it lands first — the LAN ordering, where ICE beats the
     // relay's TCP connect. Parking it as if it were a relay commits the relay on arrival.

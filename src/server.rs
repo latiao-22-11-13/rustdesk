@@ -217,6 +217,17 @@ pub async fn create_tcp_connection(
     secure: bool,
     meta: ConnectionMeta,
 ) -> ResultType<()> {
+    create_connection(server, stream, addr, secure, meta, false).await
+}
+
+async fn create_connection(
+    server: ServerPtr,
+    stream: Stream,
+    addr: SocketAddr,
+    secure: bool,
+    meta: ConnectionMeta,
+    rustdesk_relay: bool,
+) -> ResultType<()> {
     let mut stream = stream;
     // The address the connection layer keys on, whitelist and admission alike.
     let addr = hbb_common::try_into_v4(addr);
@@ -247,6 +258,11 @@ pub async fn create_tcp_connection(
         }
         log::info!("wake up macos");
     }
+    let direct = if stream.is_webrtc() {
+        stream.webrtc_relayed().await == Some(false)
+    } else {
+        !rustdesk_relay
+    };
     Connection::start(
         addr,
         stream,
@@ -254,6 +270,7 @@ pub async fn create_tcp_connection(
         Arc::downgrade(&server),
         meta,
         unauthorized,
+        direct,
     )
     .await;
     Ok(())
@@ -420,7 +437,7 @@ async fn create_relay_connection_(
         ..Default::default()
     });
     stream.send(&msg_out).await?;
-    create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
+    create_connection(server, stream, peer_addr, secure, meta, true).await?;
     Ok(())
 }
 

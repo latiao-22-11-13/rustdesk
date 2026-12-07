@@ -359,6 +359,7 @@ pub struct Connection {
     inner: ConnInner,
     display_idx: usize,
     stream: super::Stream,
+    direct: bool,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -537,6 +538,7 @@ impl Connection {
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
+        direct: bool,
     ) {
         let super::ConnectionMeta {
             control_permissions,
@@ -583,6 +585,7 @@ impl Connection {
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
             stream,
+            direct,
             server,
             hash,
             read_jobs: Vec::new(),
@@ -1966,6 +1969,7 @@ impl Connection {
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
+            self.direct,
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -7085,6 +7089,7 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            direct: bool,
         ) -> Self {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
@@ -7106,7 +7111,7 @@ mod raii {
                 video_service::VIDEO_QOS
                     .lock()
                     .unwrap()
-                    .on_connection_open(conn_id);
+                    .on_connection_open(conn_id, direct);
             }
             Self(conn_id, conn_type)
         }

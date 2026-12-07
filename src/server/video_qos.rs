@@ -65,6 +65,7 @@ const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
+const CLEAN_RATIO_SAMPLES: u8 = 3;
 
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
@@ -266,6 +267,7 @@ struct UserData {
     delay: UserDelay,
     record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
+    direct: bool,
 }
 
 impl UserData {
@@ -297,6 +299,8 @@ pub struct VideoQoS {
     adjust_ratio_instant: Instant,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
+    last_clean_ratio: f32,
+    clean_ratio_samples: u8,
     #[cfg(test)]
     test_now: Option<Instant>,
 }
@@ -312,6 +316,8 @@ impl Default for VideoQoS {
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
+            last_clean_ratio: 0.0,
+            clean_ratio_samples: 0,
             #[cfg(test)]
             test_now: None,
         }
@@ -393,12 +399,14 @@ impl VideoQoS {
 // User session management
 impl VideoQoS {
     // Initialize new user session
-    pub fn on_connection_open(&mut self, id: i32) {
+    pub fn on_connection_open(&mut self, id: i32, direct: bool) {
         let user = UserData {
             joined_at: Some(self.now()),
+            direct,
             ..Default::default()
         };
         self.users.insert(id, user);
+        self.reset_direct_recovery();
         self.abr_config = Config::get_option("enable-abr") != "N";
     }
 
@@ -451,6 +459,7 @@ impl VideoQoS {
             user.quality = quality;
             // update ratio directly
             self.ratio = self.latest_quality().ratio();
+            self.reset_direct_recovery();
         }
     }
 
@@ -462,6 +471,7 @@ impl VideoQoS {
 
     pub fn user_network_delay(&mut self, id: i32, delay: u32) {
         let target_ratio = self.latest_quality().ratio();
+        let track_direct = self.users.len() == 1 && self.in_vbr_state();
         // Fewer frames only save bytes with encoders that size frames for a fixed rate;
         // bitrate-targeted encoders keep the bitrate, so the bitrate has to come down first.
         let bitrate_first = self.can_reduce_bitrate();
@@ -571,6 +581,17 @@ impl VideoQoS {
             adjust_ratio = user.delay.fps.is_none();
             user.delay.fps = Some(fps);
             let base = user.delay.rtt_calculator.get_rtt().unwrap_or_default();
+            if track_direct && user.direct {
+                if !braked
+                    && delay.saturating_sub(base) < DELAY_THRESHOLD_150MS
+                    && avg_delay < DELAY_THRESHOLD_150MS
+                {
+                    self.clean_ratio_samples =
+                        (self.clean_ratio_samples + 1).min(CLEAN_RATIO_SAMPLES);
+                } else {
+                    self.clean_ratio_samples = 0;
+                }
+            }
             log::trace!(
                 "qos_trace t={} id={id} delay={delay} base={base} excess={} avg={avg_delay} bad={} good={} braked={braked} fps={fps} ratio={:.3} reduce_bitrate={reduce_bitrate}",
                 hbb_common::get_time(),
@@ -605,6 +626,9 @@ impl VideoQoS {
             return;
         }
         user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
+        if user.direct {
+            self.clean_ratio_samples = 0;
+        }
         user.delay.add_delay(elapsed as u32);
         // Halve for every second the probe stays out beyond the first: two seconds
         // halve, three quarter, and so on down to the floor.
@@ -660,6 +684,7 @@ impl VideoQoS {
             }
         } else {
             self.ratio = self.latest_quality().ratio();
+            self.reset_direct_recovery();
         }
     }
 
@@ -725,6 +750,11 @@ impl VideoQoS {
     // Every ratio adjustment starts a new window for the dynamic screen counters.
     fn reset_send_counters(&mut self) {
         self.displays.values_mut().for_each(|d| d.send_counter = 0);
+    }
+
+    fn reset_direct_recovery(&mut self) {
+        self.last_clean_ratio = 0.0;
+        self.clean_ratio_samples = 0;
     }
 
     // Adjust quality ratio based on network delay and screen changes
@@ -794,6 +824,22 @@ impl VideoQoS {
             }
         }
 
+        if reduction.is_none()
+            && dynamic_screen
+            && max_delay < DELAY_THRESHOLD_150MS
+            && self.users.len() == 1
+            && self.users.values().any(|user| user.direct)
+        {
+            if self.clean_ratio_samples >= CLEAN_RATIO_SAMPLES {
+                self.last_clean_ratio = self.last_clean_ratio.max(current_ratio);
+            }
+            let restore_to = self.last_clean_ratio.min(max);
+            if self.clean_ratio_samples >= 2 && current_ratio < restore_to {
+                let step = ((restore_to - current_ratio) * 0.30).max(0.35);
+                v = (current_ratio + step).min(restore_to);
+            }
+        }
+
         if reduction.is_some() {
             for user in self.users.values_mut() {
                 if user.delay.needs_bitrate_reduction()
@@ -810,6 +856,9 @@ impl VideoQoS {
             }
         }
         self.ratio = v.clamp(min, max);
+        if self.ratio != current_ratio {
+            self.clean_ratio_samples = 0;
+        }
         self.reset_send_counters();
         self.adjust_ratio_instant = self.now();
     }
@@ -895,6 +944,51 @@ mod tests {
         }
         assert_eq!(qos.fps(), FPS);
         qos
+    }
+
+    #[test]
+    fn only_a_single_direct_viewer_recovers_quickly_toward_the_clean_ratio() {
+        for (direct, viewers) in [(true, 1), (false, 1), (true, 2)] {
+            let mut qos = VideoQoS::default();
+            qos.first_reply_adjusts_ratio = false;
+            for id in 1..=viewers {
+                qos.on_connection_open(id, direct);
+            }
+            qos.abr_config = true;
+            qos.user_image_quality(1, 200 << 8);
+            qos.new_display("test".to_owned());
+            qos.set_support_changing_quality("test", true);
+            qos.store_bitrate(15_000);
+
+            for _ in 0..3 {
+                for id in 1..=viewers {
+                    qos.user_network_delay(id, 10);
+                }
+            }
+            qos.advance_ms(3000);
+            qos.update_display_data("test", 10);
+            let clean = qos.ratio();
+            assert_eq!(clean, 4.0);
+
+            qos.advance_ms(3000);
+            qos.user_network_delay(1, 1000);
+            qos.user_network_delay(1, 1000);
+            let reduced = qos.ratio();
+            assert!(reduced < clean);
+
+            for _ in 0..3 {
+                qos.user_network_delay(1, 10);
+            }
+            qos.advance_ms(3000);
+            qos.update_display_data("test", 10);
+            let recovered = qos.ratio();
+            if direct && viewers == 1 {
+                assert!((recovered - (reduced + 0.35)).abs() < 0.001);
+                assert!(recovered < clean);
+            } else {
+                assert!((recovered - reduced * 1.01).abs() < 0.001);
+            }
+        }
     }
 
     #[test]
