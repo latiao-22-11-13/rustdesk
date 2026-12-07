@@ -260,6 +260,17 @@ jobs:
           git clone https://github.com/rustdesk-org/hwcodec.git vendor/hwcodec
           git -C vendor/hwcodec checkout ec38ebaf2454269d4c5668a57e3813c6e5541be7
           git -C vendor/hwcodec submodule update --init --recursive
+          $profileOld = @'
+            if (name.find("h264") != std::string::npos) {
+              c->profile = FF_PROFILE_H264_HIGH;
+          '@
+          $profileNew = @'
+            if (name == "h264_amf") {
+              c->profile = FF_PROFILE_H264_CONSTRAINED_BASELINE;
+            } else if (name.find("h264") != std::string::npos) {
+              c->profile = FF_PROFILE_H264_HIGH;
+          '@
+          Replace-Exact 'vendor/hwcodec/cpp/common/util.cpp' ($profileOld.Replace("`r`n", "`n")) ($profileNew.Replace("`r`n", "`n"))
           $amfOld = @'
             if (name.find("amf") != std::string::npos) {
               if ((ret = av_opt_set(priv_data, "query_timeout", "1000", 0)) < 0) {
@@ -284,6 +295,11 @@ jobs:
               int qpel_ret = av_opt_set_int(priv_data, "me_quarter_pel", 0, 0);
               const char *skip_opt = (name.find("hevc") != std::string::npos) ? "skip_frame" : "frame_skipping";
               int skip_ret = av_opt_set_int(priv_data, skip_opt, 0, 0);
+              std::string cavlc_log;
+              if (name == "h264_amf") {
+                int cavlc_ret = av_opt_set(priv_data, "coder", "cavlc", 0);
+                cavlc_log = " cavlc=" + std::to_string(cavlc_ret >= 0);
+              }
               LOG_INFO(std::string("amf low-latency profile applied for ") + name +
                        " usage_ull=" + std::to_string(ull_ret >= 0) +
                        " quality_speed=" + std::to_string(spd_ret >= 0) +
@@ -293,11 +309,11 @@ jobs:
                        " hrd_off=" + std::to_string(hrd_ret >= 0) +
                        " latency=" + std::to_string(lat_ret >= 0) +
                        " qpel_off=" + std::to_string(qpel_ret >= 0) +
-                       " skip_off=" + std::to_string(skip_ret >= 0));
+                       " skip_off=" + std::to_string(skip_ret >= 0) + cavlc_log);
             }
           '@
           Replace-Exact 'vendor/hwcodec/cpp/common/util.cpp' ($amfOld.Replace("`r`n", "`n")) ($amfNew.Replace("`r`n", "`n"))
-          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' '#include <memory>' "#include <chrono>`n#include <memory>"
+          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' '#include <memory>' "#include <chrono>`n#include <memory>`n#include <thread>"
           $vramFieldsOld = @'
             const int align_ = 0;
             const bool full_range_ = false;
@@ -317,9 +333,20 @@ jobs:
             uint64_t amf_recv_first_cnt_ = 0;
             uint64_t amf_recv_tail_us_ = 0;
             uint64_t amf_recv_tail_cnt_ = 0;
+            bool amf_poll_only_ = false;
+            bool amf_pending_ = false;
           '@
           Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' ($vramFieldsOld.Replace("`r`n", "`n")) ($vramFieldsNew.Replace("`r`n", "`n"))
           Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' '    util_encode::set_rate_control(c_, encoder_->name_, RC_CBR, -1);' '    util_encode::set_rate_control(c_, encoder_->name_, encoder_->driver_ == EncoderDriver::AMF ? RC_VBR : RC_CBR, -1);'
+          $pollInit = @'
+              if (handle_ && width_ == 2560 && height_ == 1440 && encoder_->name_ == "h264_amf") {
+                int poll_ret = av_opt_set_int(c_->priv_data, "query_timeout", 0, 0);
+                amf_poll_only_ = poll_ret >= 0;
+                LOG_INFO(std::string("amf poll-only output enabled=") + std::to_string(amf_poll_only_));
+              }
+              // util_encode::set_quality(c_->priv_data, encoder_->name_, Quality_Default);
+          '@
+          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' '    // util_encode::set_quality(c_->priv_data, encoder_->name_, Quality_Default);' ($pollInit.Replace("`r`n", "`n"))
           $vramEncOld = @'
             int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms) {
               repeat_ready_ = false;
@@ -332,15 +359,18 @@ jobs:
             }
           '@
           $vramEncNew = @'
-            int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms) {
+            int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms,
+                       int (*prefetch)(void *) = nullptr, void *prefetch_obj = nullptr) {
               repeat_ready_ = false;
+              if (amf_pending_)
+                return -1;
               auto t0 = std::chrono::steady_clock::now();
               if (!texture || !convert(texture))
                 return -1;
               auto t1 = std::chrono::steady_clock::now();
               uint64_t conv_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
 
-              int result = do_encode(callback, obj, ms, true, conv_us);
+              int result = do_encode(callback, obj, ms, true, conv_us, prefetch, prefetch_obj);
               repeat_ready_ = result == 0;
               return result;
             }
@@ -379,7 +409,13 @@ jobs:
             }
           '@
           $doEncNew = @'
-            int do_encode(EncodeCallback callback, const void *obj, int64_t ms, bool record_amf_stats = false, uint64_t conv_us = 0) {
+            int do_encode(EncodeCallback callback, const void *obj, int64_t ms,
+                          bool record_amf_stats = false, uint64_t conv_us = 0,
+                          int (*prefetch)(void *) = nullptr, void *prefetch_obj = nullptr) {
+              if (amf_pending_)
+                return -1;
+              // The converted NV12 frame can be reused only after this submission completes.
+              amf_pending_ = amf_poll_only_;
               int ret;
               bool encoded = false;
               frame_->pts = ms;
@@ -407,6 +443,12 @@ jobs:
                   recv_tail_us += r_us;
                 }
                 if (ret < 0) {
+                  if (ret == AVERROR(EAGAIN) && amf_pending_) {
+                    if (!prefetch || !prefetch(prefetch_obj))
+                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    ret = 0;
+                    continue;
+                  }
                   if (ret != AVERROR(EAGAIN)) {
                     LOG_ERROR(std::string("avcodec_receive_packet failed, ret = ") + av_err2str(ret));
                   }
@@ -416,6 +458,11 @@ jobs:
                   LOG_ERROR(std::string("avcodec_receive_packet failed, pkt size is 0"));
                   goto _exit;
                 }
+                if (amf_pending_ && pkt_->pts != ms) {
+                  LOG_ERROR("amf poll returned an unexpected frame timestamp");
+                  goto _exit;
+                }
+                amf_pending_ = false;
                 encoded = true;
                 got_first = true;
                 pkts_this_call++;
@@ -461,6 +508,104 @@ jobs:
             }
           '@
           Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' ($doEncOld.Replace("`r`n", "`n")) ($doEncNew.Replace("`r`n", "`n"))
+          $prefetchEntry = @'
+          int ffmpeg_vram_encode_with_prefetch(FFmpegVRamEncoder *encoder, void *texture,
+                                              EncodeCallback callback, void *obj, int64_t ms,
+                                              int (*prefetch)(void *), void *prefetch_obj) noexcept {
+            try {
+              return encoder->encode(texture, callback, obj, ms, prefetch, prefetch_obj);
+            } catch (const std::exception &e) {
+              LOG_ERROR(std::string("ffmpeg_vram_encode_with_prefetch failed, ") + e.what());
+            } catch (...) {
+              LOG_ERROR("ffmpeg_vram_encode_with_prefetch: unknown exception");
+            }
+            return -1;
+          }
+
+          int ffmpeg_vram_encode_repeat(FFmpegVRamEncoder *encoder,
+          '@
+          Replace-Exact 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp' 'int ffmpeg_vram_encode_repeat(FFmpegVRamEncoder *encoder,' ($prefetchEntry.Replace("`r`n", "`n"))
+          $prefetchBinding = @'
+              pub fn encode_with_prefetch(
+                  &mut self,
+                  texture: *mut c_void,
+                  ms: i64,
+                  prefetch: &mut dyn FnMut() -> bool,
+              ) -> Result<&mut Vec<EncodeFrame>, i32> {
+                  extern "C" {
+                      fn ffmpeg_vram_encode_with_prefetch(
+                          encoder: *mut c_void,
+                          texture: *mut c_void,
+                          callback: Option<extern "C" fn(*const u8, c_int, i32, *const c_void, i64)>,
+                          obj: *mut c_void,
+                          ms: i64,
+                          prefetch: extern "C" fn(*mut c_void) -> c_int,
+                          prefetch_obj: *mut c_void,
+                      ) -> c_int;
+                  }
+
+                  extern "C" fn capture_next(obj: *mut c_void) -> c_int {
+                      // The native call uses this callback synchronously on the calling thread.
+                      let callback = unsafe { &mut *obj.cast::<&mut dyn FnMut() -> bool>() };
+                      callback() as c_int
+                  }
+
+                  let mut panic = None;
+                  let mut guarded = || {
+                      if panic.is_some() {
+                          return false;
+                      }
+                      match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prefetch())) {
+                          Ok(waited) => waited,
+                          Err(payload) => {
+                              panic = Some(payload);
+                              false
+                          }
+                      }
+                  };
+                  let mut callback: &mut dyn FnMut() -> bool = &mut guarded;
+                  unsafe { (&mut *self.frames).clear() };
+                  let result = unsafe {
+                      ffmpeg_vram_encode_with_prefetch(
+                          self.codec,
+                          texture,
+                          Some(Self::callback),
+                          self.frames.cast(),
+                          ms,
+                          capture_next,
+                          (&mut callback as *mut &mut dyn FnMut() -> bool).cast(),
+                      )
+                  };
+                  if let Some(payload) = panic {
+                      std::panic::resume_unwind(payload);
+                  }
+                  if result == 0 {
+                      Ok(unsafe { &mut *self.frames })
+                  } else {
+                      Err(result)
+                  }
+              }
+
+              pub fn set_bitrate(&mut self, kbs: i32) -> Result<(), i32> {
+          '@
+          Replace-Exact 'vendor/hwcodec/src/vram/encode.rs' '    pub fn set_bitrate(&mut self, kbs: i32) -> Result<(), i32> {' ($prefetchBinding.Replace("`r`n", "`n"))
+          $prefetchOld = @'
+                  _prefetch: &mut dyn FnMut() -> bool,
+              ) -> ResultType<std::vec::Drain<'_, EncodeFrame>> {
+                  // The performance package links the optional prefetch entry point.
+                  self.encode(texture, ms)
+              }
+          '@
+          $prefetchNew = @'
+                  prefetch: &mut dyn FnMut() -> bool,
+              ) -> ResultType<std::vec::Drain<'_, EncodeFrame>> {
+                  match self.encoder.encode_with_prefetch(texture, ms, prefetch) {
+                      Ok(frames) => Ok(frames.drain(..)),
+                      Err(code) => Err(anyhow!("VRAM encode failed: {}", code)),
+                  }
+              }
+          '@
+          Replace-Exact 'libs/scrap/src/common/vram.rs' ($prefetchOld.Replace("`r`n", "`n")) ($prefetchNew.Replace("`r`n", "`n"))
           $cargoPatch = "`n[patch.`"https://github.com/rustdesk-org/hwcodec`"]`nhwcodec = { path = `"vendor/hwcodec`" }`n"
           [IO.File]::AppendAllText((Resolve-Path -LiteralPath 'Cargo.toml').Path, $cargoPatch)
 
@@ -545,6 +690,8 @@ jobs:
 
       - name: Build the Flutter app with hardware codec and VRAM support
         shell: pwsh
+        env:
+          RUSTDESK_AMF_PREFETCH: '1'
         run: |
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw 'RustDesk build failed' }
@@ -583,7 +730,7 @@ jobs:
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
             'identity=RustDeskPerf'
-            'perf_patch=mac-ui-v1+dxgi-inplace-recover-vram-amf-vbr-latency-stage-timing'
+            'perf_patch=mac-ui-v1+v4-cavlc-overlap-webrtc4s-2k4500k'
             "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
             "librustdesk_dll_sha256=$((Get-FileHash -LiteralPath (Join-Path $app.DirectoryName 'librustdesk.dll') -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
@@ -591,7 +738,7 @@ jobs:
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-mac-ui-v1
+          name: rustdesk-windows-x64-perf-v4
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7

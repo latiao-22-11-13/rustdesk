@@ -937,7 +937,7 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
         (1600, 900, 1500),   // HD+, 1440k pixels
         (1920, 1080, 2073),  // 1080p, 2073k pixels
         (2048, 1080, 2200),  // 2K DCI, 2211k pixels
-        (2560, 1440, 3000),  // 2K QHD, 3686k pixels
+        (2560, 1440, 4500),  // 2K QHD, 3686k pixels
         (3440, 1440, 4000),  // UWQHD, 4953k pixels
         (3840, 2160, 5000),  // 4K UHD, 8294k pixels
         (7680, 4320, 12000), // 8K UHD, 33177k pixels

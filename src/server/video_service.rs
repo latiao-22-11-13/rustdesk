@@ -692,6 +692,13 @@ fn run(vs: VideoService) -> ResultType<()> {
     };
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
+    #[cfg(all(windows, feature = "vram"))]
+    let amf_overlap = option_env!("RUSTDESK_AMF_PREFETCH").is_some()
+        && (c.width, c.height) == (2560, 1440)
+        && codec_format == CodecFormat::H264
+        && matches!(&encoder_cfg, EncoderCfg::VRAM(cfg) if matches!(cfg.feature.vendor, scrap::vram::Driver::AMF));
+    #[cfg(all(windows, feature = "vram"))]
+    let mut prefetched = None;
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {
@@ -820,7 +827,14 @@ fn run(vs: VideoService) -> ResultType<()> {
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let capture_started = perf.as_ref().map(|_| Instant::now());
-        let res = match c.frame(spf) {
+        #[cfg(all(windows, feature = "vram"))]
+        let capture = match prefetched.take() {
+            Some(result) => result.map(scrap::Frame::Texture),
+            None => c.frame(spf),
+        };
+        #[cfg(not(all(windows, feature = "vram")))]
+        let capture = c.frame(spf);
+        let res = match capture {
             Ok(frame) => {
                 let capture_time = capture_started.map(|started| started.elapsed());
                 repeat_encode_counter = 0;
@@ -877,20 +891,56 @@ fn run(vs: VideoService) -> ResultType<()> {
                     static_refresh.on_frame(&frame);
                     let prepare_time = prepare_started.map(|started| started.elapsed());
                     let encode_started = capture_time.map(|_| Instant::now());
-                    let result = handle_one_frame(
-                        display_idx,
-                        &sp,
-                        frame,
-                        ms,
-                        &mut encoder,
-                        recorder.clone(),
-                        &mut encode_fail_counter,
-                        &mut first_frame,
-                        &mut encoder_warmed_up,
-                        capture_width,
-                        capture_height,
-                        perf.as_mut().map(|metrics| &mut metrics.fresh_video),
-                    )?;
+                    macro_rules! encode_captured {
+                        ($input:expr) => {
+                            handle_one_frame(
+                                display_idx,
+                                &sp,
+                                $input,
+                                ms,
+                                &mut encoder,
+                                recorder.clone(),
+                                &mut encode_fail_counter,
+                                &mut first_frame,
+                                &mut encoder_warmed_up,
+                                capture_width,
+                                capture_height,
+                                perf.as_mut().map(|metrics| &mut metrics.fresh_video),
+                            )?
+                        };
+                    }
+                    let result = match frame {
+                        #[cfg(all(windows, feature = "vram"))]
+                        EncodeInput::Texture(texture) if amf_overlap => {
+                            // hwcodec calls this only after converting the current capture
+                            // into its own NV12 input. Keep any next texture held by DXGI
+                            // until the next iteration consumes it.
+                            let mut capture_next = || {
+                                let poll_interval = Duration::from_millis(1);
+                                if prefetched.is_some() {
+                                    std::thread::sleep(poll_interval);
+                                    return true;
+                                }
+                                match c.frame(poll_interval) {
+                                    Ok(scrap::Frame::Texture(texture)) => {
+                                        prefetched = Some(Ok(texture));
+                                    }
+                                    Ok(scrap::Frame::PixelBuffer(_)) => {
+                                        prefetched =
+                                            Some(Err(std::io::ErrorKind::InvalidData.into()));
+                                    }
+                                    Err(err) if err.kind() == WouldBlock => {}
+                                    Err(err) => prefetched = Some(Err(err)),
+                                }
+                                true
+                            };
+                            encode_captured!(EncodeInput::TextureWithPrefetch(
+                                texture,
+                                &mut capture_next,
+                            ))
+                        }
+                        frame => encode_captured!(frame),
+                    };
                     if let (Some(perf), Some(capture), Some(prepare), Some(encode)) =
                         (perf.as_mut(), capture_time, prepare_time, encode_started)
                     {

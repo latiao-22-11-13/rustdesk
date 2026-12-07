@@ -1,0 +1,45 @@
+diff --git a/libavcodec/amfenc.c b/libavcodec/amfenc.c
+--- a/libavcodec/amfenc.c
++++ b/libavcodec/amfenc.c
+@@ -670,6 +670,7 @@
+     int         block_and_wait;
+     int         query_output_data_flag = 0;
+     AMF_RESULT  res_resubmit;
++    const int poll_only = avctx->codec_id == AV_CODEC_ID_H264 && ctx->query_timeout == 0;
+ 
+     reconfig_encoder(avctx);
+ 
+@@ -678,6 +679,9 @@
+ 
+     if (!frame->buf[0]) {
+         ret = ff_encode_get_frame(avctx, frame);
++        /* A receive-only call must poll submitted work without draining. */
++        if (ret == AVERROR(EAGAIN) && poll_only && av_fifo_can_read(ctx->timestamp_list))
++            goto query_output;
+         if (ret < 0 && ret != AVERROR_EOF)
+             return ret;
+     }
+@@ -813,6 +817,7 @@
+     }
+ 
+ 
++query_output:
+     do {
+         block_and_wait = 0;
+         // poll data
+@@ -880,13 +885,13 @@
+             }
+         }
+ 
+-        if (query_output_data_flag == 0) {
++        if (query_output_data_flag == 0 && (!poll_only || ctx->eof || ctx->delayed_drain)) {
+             if (res_resubmit == AMF_INPUT_FULL || ctx->delayed_drain || (ctx->eof && res_query != AMF_EOF) || (ctx->hwsurfaces_in_queue >= ctx->hwsurfaces_in_queue_max)) {
+                 block_and_wait = 1;
+                 av_usleep(1000);
+             }
+         }
+-    } while (false); // already set query timeout
++    } while (poll_only && block_and_wait); // poll-only mode still waits during drain
+ 
+     if (res_query == AMF_EOF) {
+         ret = AVERROR_EOF;

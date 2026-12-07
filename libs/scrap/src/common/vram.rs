@@ -114,10 +114,13 @@ impl EncoderApi for VRamEncoder {
         }
         let mut vf = VideoFrame::new();
         let mut frames = Vec::new();
-        let result = if repeated {
-            self.encode_repeat(ms)
-        } else {
-            self.encode(texture, ms)
+        let result = match frame {
+            #[cfg(all(windows, feature = "vram"))]
+            EncodeInput::TextureWithPrefetch(_, prefetch) => {
+                self.encode_with_prefetch(texture, ms, prefetch)
+            }
+            _ if repeated => self.encode_repeat(ms),
+            _ => self.encode(texture, ms),
         };
         for frame in result.with_context(|| "Failed to encode")? {
             frames.push(EncodedVideoFrame {
@@ -275,6 +278,17 @@ impl VRamEncoder {
             Ok(frames) => Ok(frames.drain(..)),
             Err(code) => Err(anyhow!("VRAM encode failed: {}", code)),
         }
+    }
+
+    #[cfg(all(windows, feature = "vram"))]
+    fn encode_with_prefetch(
+        &mut self,
+        texture: *mut c_void,
+        ms: i64,
+        _prefetch: &mut dyn FnMut() -> bool,
+    ) -> ResultType<std::vec::Drain<'_, EncodeFrame>> {
+        // The performance package links the optional prefetch entry point.
+        self.encode(texture, ms)
     }
 
     fn encode_repeat(&mut self, ms: i64) -> ResultType<std::vec::Drain<'_, EncodeFrame>> {
