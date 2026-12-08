@@ -825,7 +825,7 @@ jobs:
                 return AMF_PIPELINE_FAILED;
               if (!has_pending())
                 return 0;
-              const int result = receive_amf(callback, obj, 0);
+              const int result = receive_amf(callback, obj, AMF_SLOTS);
               report_amf_async();
               return result;
             }
@@ -960,7 +960,7 @@ jobs:
               amf_conv_us_ += elapsed_us(started);
               if (submit_amf(slot, ms) < 0)
                 return fail_amf_pipeline("submission");
-              int ret = receive_amf(callback, obj, AMF_SLOTS - 1);
+              int ret = receive_amf(callback, obj, AMF_SLOTS);
               repeat_ready_ = ret == 0;
               if (amf_packets_ == packets_before)
                 ++amf_no_output_;
@@ -1234,7 +1234,7 @@ jobs:
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
             'identity=RustDeskPerf'
-            'perf_patch=mac-ui-v1+v6-auto-hz-depth2-fix-60fps-udp2m'
+            'perf_patch=mac-ui-v1+v7-amf-depth2-nonblock-auto-hz-60fps-udp2m'
             "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
             "librustdesk_dll_sha256=$((Get-FileHash -LiteralPath (Join-Path $app.DirectoryName 'librustdesk.dll') -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
@@ -1242,7 +1242,7 @@ jobs:
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-perf-v6
+          name: rustdesk-windows-x64-perf-v7
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7
