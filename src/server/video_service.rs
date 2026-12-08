@@ -846,20 +846,12 @@ fn run(vs: VideoService) -> ResultType<()> {
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let capture_started = perf.as_ref().map(|_| Instant::now());
         #[cfg(all(windows, feature = "vram"))]
-        let capture_timeout = if encoder.has_pending() {
-            Duration::from_millis(1)
-        } else {
-            spf
-        };
-        #[cfg(all(windows, feature = "vram"))]
         let capture: std::io::Result<scrap::Frame<'_>> = match prefetched.take() {
             Some(result) => result.map(scrap::Frame::Texture),
-            None => c.frame(capture_timeout),
+            None => c.frame(spf),
         };
         #[cfg(not(all(windows, feature = "vram")))]
         let capture = c.frame(spf);
-        #[cfg(all(windows, feature = "vram"))]
-        let mut emitted_frame = false;
         let res = match capture {
             Ok(frame) => {
                 let capture_time = capture_started.map(|started| started.elapsed());
@@ -938,7 +930,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             let prepare_time = prepare_started.map(|started| started.elapsed());
                             let encode_started = capture_time.map(|_| Instant::now());
                             // `frame` is destructured into a Copy raw texture handle so the
-                            // `&mut c` borrow from capture has ended before `capture_next`
+                            // `&mut c` borrow from `c.frame(spf)` has ended before `capture_next`
                             // acquires the next DXGI texture during AMF's async encode wait.
                             let mut capture_next = || {
                                 let poll_interval = Duration::from_millis(1);
@@ -980,12 +972,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         perf.record_frame(capture, prepare, encode.elapsed());
                     }
                     static_refresh.on_frame_encoded(&result);
-                    let sent = !result.send_conn_ids.is_empty();
-                    #[cfg(all(windows, feature = "vram"))]
-                    {
-                        emitted_frame = sent;
-                    }
-                    send_counter += usize::from(sent);
+                    send_counter += usize::from(!result.send_conn_ids.is_empty());
                     frame_controller.set_send(now, result.send_conn_ids);
                 }
                 #[cfg(windows)]
@@ -1003,28 +990,6 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
-                #[cfg(all(windows, feature = "vram"))]
-                if encoder.has_pending() {
-                    let result = handle_one_frame(
-                        display_idx,
-                        &sp,
-                        EncodeInput::PollPending,
-                        ms,
-                        &mut encoder,
-                        recorder.clone(),
-                        &mut encode_fail_counter,
-                        &mut first_frame,
-                        &mut encoder_warmed_up,
-                        capture_width,
-                        capture_height,
-                        perf.as_mut().map(|metrics| &mut metrics.fresh_video),
-                    )?;
-                    static_refresh.on_frame_encoded(&result);
-                    emitted_frame = !result.send_conn_ids.is_empty();
-                    send_counter += usize::from(emitted_frame);
-                    frame_controller.set_send(now, result.send_conn_ids);
-                }
-
                 #[cfg(windows)]
                 if dxgi_recovery_started
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
@@ -1076,10 +1041,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                         .send_conn_ids;
                         let sent = !send_conn_ids.is_empty();
                         static_refresh.on_encoded(sent);
-                        #[cfg(all(windows, feature = "vram"))]
-                        {
-                            emitted_frame |= sent;
-                        }
                         send_counter += usize::from(sent);
                         frame_controller.set_send(now, send_conn_ids);
                     }
@@ -1159,10 +1120,6 @@ fn run(vs: VideoService) -> ResultType<()> {
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        #[cfg(all(windows, feature = "vram"))]
-        if encoder.has_pending() && !emitted_frame {
-            continue;
-        }
         if elapsed < spf {
             std::thread::sleep(spf - elapsed);
         }
@@ -1540,16 +1497,14 @@ fn handle_one_frame(
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut vpx_no_output = false;
     let first = *first_frame;
+    *first_frame = false;
     let encode_started = perf.as_ref().map(|_| Instant::now());
     let encoded = encoder.encode_to_message(frame, ms);
     if let (Some(perf), Some(started)) = (perf.as_deref_mut(), encode_started) {
         perf.encode.record(started.elapsed());
     }
     match encoded {
-        #[cfg(all(windows, feature = "vram"))]
-        Ok(vf) if vf.union.is_none() => {}
         Ok(mut vf) => {
-            *first_frame = false;
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
             vf.display = display as _;
@@ -1567,7 +1522,6 @@ fn handle_one_frame(
             }
         }
         Err(e) => {
-            *first_frame = false;
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android
