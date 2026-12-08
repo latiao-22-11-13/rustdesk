@@ -1,4 +1,4 @@
-# Windows x64 isolated 1440p high-refresh + direct-connect perf package (perf-v4)
+# Windows x64 isolated 1440p high-refresh + direct-connect perf package (perf-v5)
 name: Windows x64 isolated 1440p test package
 
 on:
@@ -68,7 +68,23 @@ jobs:
           }
 
           $webrtc = 'libs/hbb_common/src/webrtc.rs'
-          Replace-Exact $webrtc "How many binding requests the answerer's ICE agent sends on a pair without a response" 'How many binding requests either ICE agent sends on a pair without a response'
+          $iceBudgetOld = @'
+              /// How many binding requests the answerer's ICE agent sends on a pair without a response
+              /// before giving up on it: 74 at the 200ms check interval is ~14.8s, just inside the 15s
+              /// persistence libwebrtc gives a pair (`CONNECTION_WRITE_TIMEOUT`), so both ends of a
+              /// browser session keep checking for about the same time. The ICE crate's default of 7
+              /// (~1.4s) is a server-side choice that assumes the other side keeps knocking; behind an
+              /// address-restricted NAT those requests are also what keep this side's mapping open to
+              /// the remote's checks, so stopping early closes the door on a pair that would have
+              /// connected once the path cleared, however long the remote keeps trying. Bounded by
+              /// `CONNECT_TIMEOUT` (18s).
+              const ICE_MAX_BINDING_REQUESTS: u16 = 74;
+          '@
+          $iceBudgetNew = @'
+              /// Keep unresponsive pairs alive for ~6s at 50ms pacing, past the 4s post-answer window.
+              const ICE_MAX_BINDING_REQUESTS: u16 = 120;
+          '@
+          Replace-Exact $webrtc ($iceBudgetOld.Replace("`r`n", "`n")) ($iceBudgetNew.Replace("`r`n", "`n"))
           $iceSettingsOld = @'
                   // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
                   // desktop controller keeps the crate default so it stays an unchanged comparison
@@ -77,8 +93,41 @@ jobs:
                       s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
                   }
           '@
-          Replace-Exact $webrtc ($iceSettingsOld.Replace("`r`n", "`n")) '        s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));'
+          $iceSettingsNew = @'
+                  s.set_ice_check_interval(Some(Duration::from_millis(50)));
+                  s.set_host_acceptance_min_wait(Some(Duration::from_millis(0)));
+                  s.set_srflx_acceptance_min_wait(Some(Duration::from_millis(80)));
+                  s.set_prflx_acceptance_min_wait(Some(Duration::from_millis(120)));
+                  s.set_relay_acceptance_min_wait(Some(Duration::from_millis(2000)));
+                  s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
+                  #[cfg(windows)]
+                  if !force_relay {
+                      s.set_network_types(vec![webrtc::ice::network_type::NetworkType::Udp4]);
+                  }
+          '@
+          Replace-Exact $webrtc ($iceSettingsOld.Replace("`r`n", "`n")) ($iceSettingsNew.Replace("`r`n", "`n"))
           Replace-Exact $webrtc '            IpAddr::V4(_) => true,' '            IpAddr::V4(v4) => !v4.is_link_local(),'
+          $stunOld = @'
+          // Four networks, not four names: webrtc-ice queries each URL from its own socket, so entries
+          // sharing a host buy no redundancy - the two this list used to carry failed together, in the same
+          // millisecond, on a peer whose route to that one host was down. Two anycast, two unicast; the 443
+          // entry is for networks that pass no other UDP port.
+          static DEFAULT_ICE_SERVERS: [&str; 4] = [
+              "stun:stun.cloudflare.com:3478",
+              "stun:stun.l.google.com:19302",
+              "stun:stun.antisip.com:3478",
+              "stun:stun.nextcloud.com:443",
+          ];
+          '@
+          $stunNew = @'
+          static DEFAULT_ICE_SERVERS: [&str; 3] = [
+              "stun:stun.qq.com:3478",
+              "stun:stun.miwifi.com:3478",
+              "stun:162.159.207.0:3478",
+          ];
+          '@
+          Replace-Exact $webrtc ($stunOld.Replace("`r`n", "`n")) ($stunNew.Replace("`r`n", "`n"))
+          Replace-Exact 'src/client.rs' '                match timeout(100, socket.next()).await {' '                match timeout(10, socket.next()).await {'
           $iceWaitOld = @'
               pub async fn wait_connected(&mut self, ms: u64) -> ResultType<()> {
                   if ms > 0 {
@@ -664,6 +713,371 @@ jobs:
               }
           '@
           Replace-Exact 'libs/scrap/src/common/vram.rs' ($prefetchOld.Replace("`r`n", "`n")) ($prefetchNew.Replace("`r`n", "`n"))
+
+          # 6) Keep two independent NV12 inputs in flight for the live 1440p AMF H.264 encoder.
+          $hwcodecBuild = 'vendor/hwcodec/build.rs'
+          $asyncBuild = @'
+              fn build_ffmpeg_vram(builder: &mut Build) {
+                  println!("cargo:rerun-if-env-changed=RUSTDESK_AMF_PREFETCH");
+                  if std::env::var_os("RUSTDESK_AMF_PREFETCH").is_some() {
+                      builder.define("RUSTDESK_AMF_PREFETCH", None);
+                  }
+          '@
+          Replace-Exact $hwcodecBuild '    fn build_ffmpeg_vram(builder: &mut Build) {' ($asyncBuild.Replace("`r`n", "`n"))
+
+          $vramCpp = 'vendor/hwcodec/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp'
+          $asyncFields = @'
+            bool amf_pending_ = false;
+            static constexpr int AMF_PIPELINE_FAILED = -0x5244;
+            static constexpr int AMF_SLOTS = 2;
+            int amf_async_depth_ = 0;
+            AVFrame *amf_frames_[AMF_SLOTS] = {};
+            int amf_head_ = 0;
+            int amf_in_flight_ = 0;
+            bool amf_failed_ = false;
+            uint64_t amf_recv_wait_us_ = 0;
+            uint64_t amf_drains_ = 0;
+            int amf_in_flight_max_ = 0;
+          '@
+          Replace-Exact $vramCpp '  bool amf_pending_ = false;' ($asyncFields.Replace("`r`n", "`n"))
+          $asyncMode = @'
+                amf_poll_only_ = poll_ret >= 0;
+          #ifdef RUSTDESK_AMF_PREFETCH
+                if (amf_poll_only_)
+                  amf_async_depth_ = AMF_SLOTS;
+          #endif
+                LOG_INFO(std::string("amf poll-only output enabled=") + std::to_string(amf_poll_only_) +
+                         " async_depth=" + std::to_string(amf_async_depth_));
+          '@
+          Replace-Exact $vramCpp "      amf_poll_only_ = poll_ret >= 0;`n      LOG_INFO(std::string(`"amf poll-only output enabled=`") + std::to_string(amf_poll_only_));" ($asyncMode.Replace("`r`n", "`n"))
+          # A fixed D3D11 pool is one array texture. A dynamic pool allocates separate textures.
+          Replace-Exact $vramCpp '      frames_ctx->initial_pool_size = 1;' '      frames_ctx->initial_pool_size = amf_async_depth_ == AMF_SLOTS ? 0 : 1;'
+          $asyncAlloc = @'
+              if (amf_async_depth_ == AMF_SLOTS && !init_amf_frames())
+                return false;
+              return true;
+            }
+
+            int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms,
+          '@
+          Replace-Exact $vramCpp "    return true;`n  }`n`n  int encode(void *texture, EncodeCallback callback, void *obj, int64_t ms," ($asyncAlloc.Replace("`r`n", "`n"))
+          $asyncEncode = @'
+              repeat_ready_ = false;
+              if (amf_async_depth_ == AMF_SLOTS)
+                return encode_amf_async(texture, callback, obj, ms);
+              if (amf_pending_)
+          '@
+          Replace-Exact $vramCpp "    repeat_ready_ = false;`n    if (amf_pending_)" ($asyncEncode.Replace("`r`n", "`n"))
+          $asyncRepeat = @'
+              if (amf_async_depth_ == AMF_SLOTS) {
+                int result = poll_pending(callback, obj);
+                if (result != 0)
+                  return result;
+                // With an empty FIFO, the previous slot is the latest converted input.
+                amf_head_ = (amf_head_ + AMF_SLOTS - 1) % AMF_SLOTS;
+                if (submit_amf(amf_head_, ms) < 0)
+                  return fail_amf_pipeline("repeat submission");
+                return poll_pending(callback, obj);
+              }
+
+              int result = do_encode(callback, obj, ms);
+              return result;
+            }
+
+            bool has_pending() const noexcept {
+              return !amf_failed_ && amf_in_flight_ > 0;
+            }
+
+            int poll_pending(EncodeCallback callback, void *obj) {
+              if (amf_failed_)
+                return AMF_PIPELINE_FAILED;
+              if (!has_pending())
+                return 0;
+              const int result = receive_amf(callback, obj, 0);
+              report_amf_async();
+              return result;
+            }
+
+            int destroy() noexcept {
+          '@
+          Replace-Exact $vramCpp "    int result = do_encode(callback, obj, ms);`n    return result;`n  }`n`n  int destroy() noexcept {" ($asyncRepeat.Replace("`r`n", "`n"))
+          $asyncFree = @'
+              if (frame_ && amf_async_depth_ != AMF_SLOTS)
+                release([&] { av_frame_free(&frame_); });
+              if (mapped_frame_)
+                release([&] { av_frame_free(&mapped_frame_); });
+              if (c_)
+                release([&] { avcodec_free_context(&c_); });
+              if (frame_)
+                release([&] { av_frame_free(&frame_); });
+              if (amf_frames_[1])
+                release([&] { av_frame_free(&amf_frames_[1]); });
+              if (hw_device_ctx_) {
+          '@
+          $legacyFree = @'
+              if (frame_)
+                release([&] { av_frame_free(&frame_); });
+              if (mapped_frame_)
+                release([&] { av_frame_free(&mapped_frame_); });
+              if (c_)
+                release([&] { avcodec_free_context(&c_); });
+              if (hw_device_ctx_) {
+          '@
+          Replace-Exact $vramCpp ($legacyFree.Replace("`r`n", "`n")) ($asyncFree.Replace("`r`n", "`n"))
+          $asyncConvert = @'
+            bool convert(void *texture, ID3D11Texture2D *destination = nullptr) {
+              if (frame_->format == AV_PIX_FMT_D3D11 ||
+                  frame_->format == AV_PIX_FMT_QSV) {
+                ID3D11Texture2D *texture2D = destination ? destination : encode_texture_;
+          '@
+          Replace-Exact $vramCpp "  bool convert(void *texture) {`n    if (frame_->format == AV_PIX_FMT_D3D11 ||`n        frame_->format == AV_PIX_FMT_QSV) {`n      ID3D11Texture2D *texture2D = (ID3D11Texture2D *)encode_texture_;" ($asyncConvert.Replace("`r`n", "`n"))
+
+          $asyncSteps = @'
+          private:
+            bool init_amf_frames() {
+              amf_frames_[0] = frame_;
+              AVFrame *second = amf_frames_[1] = av_frame_alloc();
+              if (!second || av_frame_copy_props(second, frame_) < 0 ||
+                  av_hwframe_get_buffer(c_->hw_frames_ctx, second, 0) < 0 ||
+                  !frame_->data[0] || !second->data[0] ||
+                  second->data[0] == frame_->data[0] || second->data[1] || frame_->data[1]) {
+                LOG_ERROR("amf async encoder could not allocate independent NV12 surfaces");
+                return false;
+              }
+              return true;
+            }
+
+            int fail_amf_pipeline(const char *stage) {
+              amf_failed_ = true;
+              repeat_ready_ = false;
+              LOG_ERROR(std::string("amf async encoder failed: ") + stage);
+              return AMF_PIPELINE_FAILED;
+            }
+
+            int submit_amf(int slot, int64_t ms) {
+              AVFrame *frame = amf_frames_[slot];
+              frame->pts = ms;
+              auto started = std::chrono::steady_clock::now();
+              int ret = avcodec_send_frame(c_, frame);
+              amf_send_us_ += elapsed_us(started);
+              if (ret < 0) {
+                LOG_ERROR(std::string("amf avcodec_send_frame failed: ") + av_err2str(ret));
+                return ret;
+              }
+              ++amf_calls_;
+              ++amf_in_flight_;
+              if (amf_in_flight_ > amf_in_flight_max_)
+                amf_in_flight_max_ = amf_in_flight_;
+              return 0;
+            }
+
+            int receive_amf(EncodeCallback callback, const void *obj, int keep) {
+              auto started = std::chrono::steady_clock::now();
+              int result = drain_amf(callback, obj, keep, started);
+              amf_recv_wait_us_ += elapsed_us(started);
+              ++amf_drains_;
+              return result;
+            }
+
+            int drain_amf(EncodeCallback callback, const void *obj, int keep,
+                          std::chrono::steady_clock::time_point started) {
+              while (amf_in_flight_ > 0) {
+                int ret = avcodec_receive_packet(c_, pkt_);
+                if (ret == AVERROR(EAGAIN)) {
+                  if (amf_in_flight_ <= keep)
+                    return 0;
+                  if (elapsed_us(started) >= uint64_t(ENCODE_TIMEOUT_MS) * 1000)
+                    return fail_amf_pipeline("output timeout");
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  continue;
+                }
+                if (ret < 0) {
+                  LOG_ERROR(std::string("amf avcodec_receive_packet failed: ") + av_err2str(ret));
+                  return fail_amf_pipeline("receive");
+                }
+                // AMF produces one packet per input with B-frames and frame skipping disabled.
+                if (!pkt_->data || pkt_->size <= 0 || pkt_->pts != amf_frames_[amf_head_]->pts) {
+                  av_packet_unref(pkt_);
+                  return fail_amf_pipeline("unexpected packet or timestamp");
+                }
+                if (callback)
+                  callback(pkt_->data, pkt_->size, pkt_->flags & AV_PKT_FLAG_KEY, obj, pkt_->pts);
+                av_packet_unref(pkt_);
+                amf_head_ = (amf_head_ + 1) % AMF_SLOTS;
+                --amf_in_flight_;
+                ++amf_packets_;
+              }
+              return 0;
+            }
+
+            int encode_amf_async(void *texture, EncodeCallback callback, void *obj, int64_t ms) {
+              if (amf_failed_)
+                return AMF_PIPELINE_FAILED;
+              const uint64_t packets_before = amf_packets_;
+              if (amf_in_flight_ == AMF_SLOTS) {
+                int ret = receive_amf(callback, obj, AMF_SLOTS - 1);
+                if (ret != 0)
+                  return ret;
+              }
+              const int slot = (amf_head_ + amf_in_flight_) % AMF_SLOTS;
+              AVFrame *frame = amf_frames_[slot];
+              auto started = std::chrono::steady_clock::now();
+              if (!texture || !av_frame_is_writable(frame) ||
+                  !convert(texture, reinterpret_cast<ID3D11Texture2D *>(frame->data[0])))
+                return fail_amf_pipeline("input surface conversion");
+              amf_conv_us_ += elapsed_us(started);
+              if (submit_amf(slot, ms) < 0)
+                return fail_amf_pipeline("submission");
+              int ret = receive_amf(callback, obj, AMF_SLOTS - 1);
+              repeat_ready_ = ret == 0;
+              if (amf_packets_ == packets_before)
+                ++amf_no_output_;
+              report_amf_async();
+              return ret;
+            }
+
+            static uint64_t elapsed_us(std::chrono::steady_clock::time_point started) {
+              return std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now() - started).count();
+            }
+
+            void report_amf_async() {
+              auto now = std::chrono::steady_clock::now();
+              if (amf_calls_ == 0 || now - amf_stat_start_ < std::chrono::seconds(1))
+                return;
+              LOG_INFO(std::string("amf_stage codec=") + encoder_->name_ +
+                       " luid=" + std::to_string(luid_) +
+                       " calls=" + std::to_string(amf_calls_) +
+                       " packets=" + std::to_string(amf_packets_) +
+                       " no_output=" + std::to_string(amf_no_output_) +
+                       " conv_mean_us=" + std::to_string(amf_conv_us_ / amf_calls_) +
+                       " send_mean_us=" + std::to_string(amf_send_us_ / amf_calls_) +
+                       " recv_wait_mean_us=" + std::to_string(amf_drains_ ? amf_recv_wait_us_ / amf_drains_ : 0) +
+                       " in_flight_max=" + std::to_string(amf_in_flight_max_));
+              amf_stat_start_ = now;
+              amf_calls_ = amf_packets_ = amf_no_output_ = 0;
+              amf_conv_us_ = amf_send_us_ = amf_recv_wait_us_ = amf_drains_ = 0;
+              amf_in_flight_max_ = amf_in_flight_;
+            }
+
+            bool choose_encoder(AdapterVendor vendor) {
+          '@
+          Replace-Exact $vramCpp "private:`n  bool choose_encoder(AdapterVendor vendor) {" ($asyncSteps.Replace("`r`n", "`n"))
+
+          $asyncEntry = @'
+          int ffmpeg_vram_has_pending(const FFmpegVRamEncoder *encoder) noexcept {
+            return encoder->has_pending();
+          }
+
+          int ffmpeg_vram_poll_pending(FFmpegVRamEncoder *encoder,
+                                       EncodeCallback callback, void *obj) noexcept {
+            try {
+              return encoder->poll_pending(callback, obj);
+            } catch (const std::exception &e) {
+              LOG_ERROR(std::string("ffmpeg_vram_poll_pending failed, ") + e.what());
+            } catch (...) {
+              LOG_ERROR("ffmpeg_vram_poll_pending: unknown exception");
+            }
+            return FFmpegVRamEncoder::AMF_PIPELINE_FAILED;
+          }
+
+          int ffmpeg_vram_encode_repeat(FFmpegVRamEncoder *encoder,
+          '@
+          Replace-Exact $vramCpp 'int ffmpeg_vram_encode_repeat(FFmpegVRamEncoder *encoder,' ($asyncEntry.Replace("`r`n", "`n"))
+
+          $asyncBinding = @'
+              pub const AMF_PIPELINE_FAILED: i32 = -0x5244;
+
+              pub fn has_pending(&self) -> bool {
+                  extern "C" {
+                      fn ffmpeg_vram_has_pending(encoder: *const c_void) -> c_int;
+                  }
+                  unsafe { ffmpeg_vram_has_pending(self.codec) != 0 }
+              }
+
+              pub fn poll_pending(&mut self) -> Result<&mut Vec<EncodeFrame>, i32> {
+                  extern "C" {
+                      fn ffmpeg_vram_poll_pending(
+                          encoder: *mut c_void,
+                          callback: Option<extern "C" fn(*const u8, c_int, i32, *const c_void, i64)>,
+                          obj: *mut c_void,
+                      ) -> c_int;
+                  }
+                  unsafe {
+                      (&mut *self.frames).clear();
+                      let result = ffmpeg_vram_poll_pending(
+                          self.codec,
+                          Some(Self::callback),
+                          self.frames.cast(),
+                      );
+                      if result == 0 {
+                          Ok(&mut *self.frames)
+                      } else {
+                          Err(result)
+                      }
+                  }
+              }
+
+              pub fn set_bitrate(&mut self, kbs: i32) -> Result<(), i32> {
+          '@
+          Replace-Exact 'vendor/hwcodec/src/vram/encode.rs' '    pub fn set_bitrate(&mut self, kbs: i32) -> Result<(), i32> {' ($asyncBinding.Replace("`r`n", "`n"))
+
+          $scrapVram = 'libs/scrap/src/common/vram.rs'
+          $pendingInput = @'
+                  let polling = matches!(&frame, EncodeInput::PollPending);
+                  let (texture, rotation) = if repeated || polling {
+          '@
+          Replace-Exact $scrapVram '        let (texture, rotation) = if repeated {' ($pendingInput.Replace("`r`n", "`n"))
+          $pendingMatch = @'
+                      EncodeInput::PollPending => Self::encode_frames(self.encoder.poll_pending()),
+                      _ if repeated => self.encode_repeat(ms),
+          '@
+          Replace-Exact $scrapVram '            _ if repeated => self.encode_repeat(ms),' ($pendingMatch.Replace("`r`n", "`n"))
+          $pendingResult = @'
+                  let result = match result {
+                      Err(e) if e.to_string() == crate::codec::ENCODE_NEED_SWITCH => return Err(e),
+                      result => result.with_context(|| "Failed to encode")?,
+                  };
+                  for frame in result {
+          '@
+          Replace-Exact $scrapVram '        for frame in result.with_context(|| "Failed to encode")? {' ($pendingResult.Replace("`r`n", "`n"))
+          Replace-Exact $scrapVram '        if repeated && frames.is_empty() {' '        if frames.is_empty() && (repeated || polling || self.has_pending()) {'
+          $pendingApi = @'
+              fn has_pending(&self) -> bool {
+                  self.encoder.has_pending()
+              }
+
+              fn yuvfmt(&self) -> EncodeYuvFormat {
+          '@
+          Replace-Exact $scrapVram '    fn yuvfmt(&self) -> EncodeYuvFormat {' ($pendingApi.Replace("`r`n", "`n"))
+          $encodeFrameResults = @'
+              fn encode_frames(
+                  result: Result<&mut Vec<EncodeFrame>, i32>,
+              ) -> ResultType<std::vec::Drain<'_, EncodeFrame>> {
+                  match result {
+                      Ok(frames) => Ok(frames.drain(..)),
+                      Err(Encoder::AMF_PIPELINE_FAILED) => bail!(crate::codec::ENCODE_NEED_SWITCH),
+                      Err(code) => Err(anyhow!("VRAM encode failed: {}", code)),
+                  }
+              }
+
+              fn encode_repeat(&mut self, ms: i64) -> ResultType<std::vec::Drain<'_, EncodeFrame>> {
+          '@
+          Replace-Exact $scrapVram '    fn encode_repeat(&mut self, ms: i64) -> ResultType<std::vec::Drain<''_, EncodeFrame>> {' ($encodeFrameResults.Replace("`r`n", "`n"))
+          $plainEncodeOld = @'
+                  match self.encoder.encode(texture, ms) {
+                      Ok(frames) => Ok(frames.drain(..)),
+                      Err(code) => Err(anyhow!("VRAM encode failed: {}", code)),
+                  }
+          '@
+          $prefetchEncodeOld = @'
+                  match self.encoder.encode_with_prefetch(texture, ms, prefetch) {
+                      Ok(frames) => Ok(frames.drain(..)),
+                      Err(code) => Err(anyhow!("VRAM encode failed: {}", code)),
+                  }
+          '@
+          Replace-Exact $scrapVram ($plainEncodeOld.Replace("`r`n", "`n")) '        Self::encode_frames(self.encoder.encode(texture, ms))'
+          Replace-Exact $scrapVram ($prefetchEncodeOld.Replace("`r`n", "`n")) '        Self::encode_frames(self.encoder.encode_with_prefetch(texture, ms, prefetch))'
           $cargoPatch = "`n[patch.`"https://github.com/rustdesk-org/hwcodec`"]`nhwcodec = { path = `"vendor/hwcodec`" }`n"
           [IO.File]::AppendAllText((Resolve-Path -LiteralPath 'Cargo.toml').Path, $cargoPatch)
 
@@ -788,7 +1202,7 @@ jobs:
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
             'identity=RustDeskPerf'
-            'perf_patch=mac-ui-v1+v4-cavlc-overlap-direct-p0p1-qos'
+            'perf_patch=mac-ui-v1+v5-amf-depth2-fast-ice-cnstun'
             "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
             "librustdesk_dll_sha256=$((Get-FileHash -LiteralPath (Join-Path $app.DirectoryName 'librustdesk.dll') -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
@@ -796,7 +1210,7 @@ jobs:
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-perf-v4
+          name: rustdesk-windows-x64-perf-v5
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7

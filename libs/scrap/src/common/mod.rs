@@ -213,6 +213,8 @@ pub enum EncodeInput<'a> {
     TextureWithPrefetch((*mut c_void, usize), &'a mut dyn FnMut() -> bool),
     #[cfg(all(windows, feature = "vram"))]
     Repeat,
+    #[cfg(all(windows, feature = "vram"))]
+    PollPending,
 }
 
 impl<'a> EncodeInput<'a> {

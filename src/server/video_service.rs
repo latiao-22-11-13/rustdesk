@@ -972,6 +972,27 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
+                #[cfg(all(windows, feature = "vram"))]
+                if encoder.has_pending() {
+                    let result = handle_one_frame(
+                        display_idx,
+                        &sp,
+                        EncodeInput::PollPending,
+                        ms,
+                        &mut encoder,
+                        recorder.clone(),
+                        &mut encode_fail_counter,
+                        &mut first_frame,
+                        &mut encoder_warmed_up,
+                        capture_width,
+                        capture_height,
+                        perf.as_mut().map(|metrics| &mut metrics.fresh_video),
+                    )?;
+                    static_refresh.on_frame_encoded(&result);
+                    frame_controller.set_send(now, result.send_conn_ids);
+                    send_counter += 1;
+                }
+
                 #[cfg(windows)]
                 if dxgi_recovery_started
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
@@ -1478,14 +1499,16 @@ fn handle_one_frame(
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut vpx_no_output = false;
     let first = *first_frame;
-    *first_frame = false;
     let encode_started = perf.as_ref().map(|_| Instant::now());
     let encoded = encoder.encode_to_message(frame, ms);
     if let (Some(perf), Some(started)) = (perf.as_deref_mut(), encode_started) {
         perf.encode.record(started.elapsed());
     }
     match encoded {
+        #[cfg(all(windows, feature = "vram"))]
+        Ok(vf) if vf.union.is_none() => {}
         Ok(mut vf) => {
+            *first_frame = false;
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
             vf.display = display as _;
@@ -1503,6 +1526,7 @@ fn handle_one_frame(
             }
         }
         Err(e) => {
+            *first_frame = false;
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android
