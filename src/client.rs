@@ -755,6 +755,11 @@ impl Client {
     /// is today's behavior, not a regression.
     const UDP_NAT_TEST_GRACE: Duration = Duration::from_millis(400);
 
+    /// Cap legacy UDP-NAT wait when this round already carries a WebRTC SDP offer:
+    /// WebRTC uses its own ICE/STUN sockets, so waiting 400ms on low-RTT domestic
+    /// rendezvous servers stalls the WebRTC offer without helping ICE.
+    const WEBRTC_UDP_NAT_WAIT_CAP: Duration = Duration::from_millis(50);
+
     /// Below this, the measured TCP connect time is not a believable WAN round trip — it was
     /// answered inside the LAN (host TUN proxy, gateway transparent proxy, or a genuinely local
     /// server) — and must not be used to size the UDP window.
@@ -762,6 +767,19 @@ impl Client {
     /// UDP-dead round loses to the racing fallback anyway), while a tight bound would let a
     /// busy proxy's occasional ~80ms handshake slip through and silently drop UDP punch.
     const TCP_RTT_PLAUSIBLE_MIN: Duration = Duration::from_millis(100);
+
+    fn udp_nat_wait_budget(rtt: Duration, carries_offer: bool) -> Duration {
+        let base = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
+            Self::UDP_NAT_TEST_GRACE
+        } else {
+            rtt / 2
+        };
+        if carries_offer {
+            base.min(Self::WEBRTC_UDP_NAT_WAIT_CAP)
+        } else {
+            base
+        }
+    }
 
     /// Delay before re-sending an ICE candidate over the rendezvous route once. The hop to the
     /// peer can be UDP (the controlled side's mediator channel), so a candidate can be lost in
@@ -992,11 +1010,7 @@ impl Client {
             // rtt is the TCP connect time. When it is too short to be a real WAN round trip it
             // says nothing about the UDP path (a TUN VPN or the LAN gateway answered the
             // handshake, not the server), so fall back to the flat grace; otherwise trust it.
-            let udp_nat_wait = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
-                Self::UDP_NAT_TEST_GRACE
-            } else {
-                rtt / 2
-            };
+            let udp_nat_wait = Self::udp_nat_wait_budget(rtt, carries_offer);
             loop {
                 let port = *udp.lock().unwrap();
                 if port > 0 {
@@ -6227,5 +6241,25 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[test]
+    fn test_udp_nat_wait_budget_caps_webrtc_offer_rounds() {
+        assert_eq!(
+            Client::udp_nat_wait_budget(Duration::from_millis(25), true),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            Client::udp_nat_wait_budget(Duration::from_millis(180), true),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            Client::udp_nat_wait_budget(Duration::from_millis(25), false),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            Client::udp_nat_wait_budget(Duration::from_millis(180), false),
+            Duration::from_millis(90)
+        );
     }
 }

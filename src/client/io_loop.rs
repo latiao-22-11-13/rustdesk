@@ -25,6 +25,31 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+
+#[inline]
+fn coalescable_mouse_move_key(
+    data: &Data,
+) -> Option<(i32, &[hbb_common::protobuf::EnumOrUnknown<ControlKey>])> {
+    let Data::Message(msg) = data else {
+        return None;
+    };
+    let Some(message::Union::MouseEvent(ev)) = msg.union.as_ref() else {
+        return None;
+    };
+    if (ev.mask & crate::input::MOUSE_TYPE_MASK) == crate::input::MOUSE_TYPE_MOVE {
+        Some((ev.mask, ev.modifiers.as_slice()))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn same_mouse_move_class(a: &Data, b: &Data) -> bool {
+    matches!(
+        (coalescable_mouse_move_key(a), coalescable_mouse_move_key(b)),
+        (Some(ka), Some(kb)) if ka == kb
+    )
+}
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -323,9 +348,25 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         d = self.receiver.recv() => {
-                            if let Some(d) = d {
+                            if let Some(mut d) = d {
+                                let mut trailing = None;
+                                if coalescable_mouse_move_key(&d).is_some() {
+                                    while let Ok(next) = self.receiver.try_recv() {
+                                        if same_mouse_move_class(&d, &next) {
+                                            d = next;
+                                        } else {
+                                            trailing = Some(next);
+                                            break;
+                                        }
+                                    }
+                                }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
+                                }
+                                if let Some(next) = trailing {
+                                    if !self.handle_msg_from_ui(next, &mut peer).await {
+                                        break;
+                                    }
                                 }
                             }
                         }

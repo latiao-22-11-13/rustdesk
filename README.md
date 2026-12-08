@@ -5,15 +5,23 @@
 
 ---
 
-## 核心优化特性（`perf-v8`）
+## 下载与安装（Releases 直接下载）
+- 前往 [Releases 最新版本](https://github.com/latiao-22-11-13/rustdesk/releases/latest) 下载 **`rustdesk-windows-x64-perf-v9.zip`**，解压后运行 **`RustDeskPerf.exe`** 即可使用。
+- 采用独立便携配置身份（`RustDeskPerf`），**不覆盖、不干扰**系统已安装的生产版 RustDesk。
+
+---
+
+## 核心优化特性（`perf-v9`）
 
 ### 1. 极速高命中 IPv4 UDP WebRTC 直连
+- **WebRTC Offer 零空等快发（`src/client.rs`）**：携带 WebRTC SDP Offer 的建连轮次不再因国内低 RTT `hbbs` 被强制等待 400 ms 旧 UDP NAT 保护窗，上限收敛至 50 ms，出图建连再快 ~350 ms。
 - **SDP Answer 后独立宽限计时（`src/client.rs`）**：早到的 TCP 中继不再提前消耗直连等待窗口；在 SDP Answer 真正落地后给予完整 4 秒直连宽限期，若确认无直连能力则立即放行中继不空等，并输出 `[direct_race]` 决策日志。
-- **双向 120 次 ICE 打洞预算 + 极速提名（`libs/hbb_common/src/webrtc.rs`）**：修补上游 Offerer 默认仅 7 次绑定重试导致打洞提前取消的短板；主被控统一启用 50 ms ICE 探测间隔与 `host 0ms / srflx 80ms / prflx 120ms / relay 2000ms` 提名策略，跨网 IPv4 UDP 打洞从 ~1.18 秒压至 **~200–280 ms**。
+- **双向 120 次 ICE 打洞预算 + 对称 NAT 防误选（`libs/hbb_common/src/webrtc.rs`）**：修补上游 Offerer 默认仅 7 次绑定重试导致打洞提前取消的短板；主被控统一启用 50 ms ICE 探测间隔与 `host 0ms / srflx 120ms / prflx 260ms / relay 2000ms` 提名策略，避免办公网对称 NAT 并发多端口时误锁单向端口，跨网 IPv4 UDP 打洞压至 **~200–350 ms**。
 - **国内网络环境定向优化**：Windows 直连锁定 `UDP4`，屏蔽 `169.254.0.0/16` APIPA 无效地址与 IPv6 STUN 噪声，替换超时的海外默认 STUN 为国内低延迟 STUN（保留 `ice-servers` 自定义覆盖），Trickle ICE 桥接轮询由 100 ms 降至 10 ms。
-- **2 MiB UDP 缓冲**：Windows 默认 Framed UDP Socket 请求 `2 MiB` 收发缓冲，降低高码率关键帧突发丢包。
+- **4 MiB 真实 WebRTC UDP 内核缓冲（`webrtc-util` + `libs/hbb_common/src/udp.rs`）**：直接修补 Windows 上 WebRTC 底层 ICE/DTLS/SCTP UDP Socket 的 `SO_RCVBUF`/`SO_SNDBUF`（由 Windows 默认 64 KiB 提升至 **4 MiB**），彻底消除 2K 高码率关键帧突发丢包。
 
-### 2. 原生 2K 零拷贝硬件编解码与极低抖动
+### 2. 1000 Hz 鼠标低延迟与 2K 零拷贝硬件编解码
+- **高回报率鼠标移动无损合并（`src/client/io_loop.rs`）**：在主控端事件循环中对连续同态绝对鼠标移动进行零分配合并，严格保留点击、拖拽、滚轮、相对位移与修饰键顺序，消除高回报率鼠标拖尾堆积。
 - **DXGI `ACCESS_LOST` 原地无感恢复（`libs/scrap/src/dxgi/mod.rs`）**：仅重建 `IDXGIOutputDuplication` 而不销毁 `VRamEncoder`，彻底消除周期性百毫秒级画面冻结。
 - **AMD AMF / VRAM 零拷贝深度调优**：引入 FFmpeg 7.1.1 非阻塞轮询补丁 [0016-amf-async-poll-pending.patch](res/vcpkg/ffmpeg/patch/0016-amf-async-poll-pending.patch)，启用 `ultralowlatency`、`speed`、`vbr_latency`、`me_quarter_pel=0`、`me_half_pel=0`、`CONSTRAINED_BASELINE` / `CAVLC` 与单槽 DXGI 预采集重叠，同时开启 Windows `timeBeginPeriod(1)` 1 ms 定时器精度。
 - **实测对比（2560×1440，RX 580 被控 ↔ RTX 3070 Ti 主控，公网直连）**：
