@@ -1963,6 +1963,10 @@ impl Connection {
         } else {
             (0, AuthConnType::Remote)
         };
+        let direct_ipv4_webrtc = auth_conn_type == AuthConnType::Remote
+            && self.direct
+            && self.stream.webrtc_remote_ipv6().await == Some(false)
+            && self.stream.webrtc_relayed().await == Some(false);
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,
@@ -1970,6 +1974,7 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
             self.direct,
+            direct_ipv4_webrtc,
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -7090,6 +7095,7 @@ mod raii {
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
             direct: bool,
+            direct_ipv4_webrtc: bool,
         ) -> Self {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
@@ -7111,7 +7117,7 @@ mod raii {
                 video_service::VIDEO_QOS
                     .lock()
                     .unwrap()
-                    .on_connection_open(conn_id, direct);
+                    .on_connection_open(conn_id, direct, direct_ipv4_webrtc);
             }
             Self(conn_id, conn_type)
         }

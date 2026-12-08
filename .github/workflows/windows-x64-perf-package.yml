@@ -1,4 +1,4 @@
-# Windows x64 isolated 1440p high-refresh + direct-connect perf package (perf-v5)
+# Windows x64 isolated 1440p high-refresh + direct-connect perf package (perf-v6)
 name: Windows x64 isolated 1440p test package
 
 on:
@@ -233,10 +233,42 @@ jobs:
           '@
           Replace-Exact 'src/server/video_service.rs' "fn run(vs: VideoService) -> ResultType<()> {`n    let mut _raii = Raii::new(vs.idx, vs.sp.name());" ($hiresGuard.Replace("`r`n", "`n"))
 
-          # 3) Raise FPS cap to 180 and remove direct-connection 9/10 haircut when decode queue is empty.
-          Replace-Exact 'src/server/video_qos.rs' 'pub const MAX_FPS: u32 = 120;' 'pub const MAX_FPS: u32 = 180;'
-          Replace-Exact 'src/client/io_loop.rs' "        let mut custom_fps = custom_fps.unwrap_or(30);`n        if custom_fps < 5 || custom_fps > 120 {`n            custom_fps = 30;`n        }" "        let custom_fps = custom_fps.unwrap_or(30).clamp(5, 180);"
+          # 3) Let direct connections use the negotiated ceiling while decoding keeps up.
           Replace-Exact 'src/client/io_loop.rs' "        let mut limited_fps = if direct {`n            min_decode_fps * 9 / 10 // 30 got 27`n        } else {`n            min_decode_fps * 4 / 5 // 30 got 24`n        };" "        let mut limited_fps = if direct {`n            if max_queue_len <= 1 {`n                custom_fps`n            } else {`n                min_decode_fps`n            }`n        } else {`n            min_decode_fps * 4 / 5 // 30 got 24`n        };"
+
+          # The pinned WebRTC SettingEngine has no socket buffer setter for its ICE sockets.
+          $udpBufferOld = @'
+              if buf_size > 0 {
+                  socket.set_recv_buffer_size(buf_size).ok();
+              }
+              log::debug!(
+                  "Receive buf size of udp {}: {:?}",
+                  addr,
+                  socket.recv_buffer_size()
+              );
+          '@
+          $udpBufferNew = @'
+              if cfg!(windows) && buf_size == 0 {
+                  const UDP_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+                  let recv = socket.set_recv_buffer_size(UDP_BUFFER_SIZE);
+                  let send = socket.set_send_buffer_size(UDP_BUFFER_SIZE);
+                  log::debug!(
+                      "UDP buffers for {addr}: requested={UDP_BUFFER_SIZE} rx={:?} tx={:?} set_rx={recv:?} set_tx={send:?}",
+                      socket.recv_buffer_size(),
+                      socket.send_buffer_size()
+                  );
+              } else {
+                  if buf_size > 0 {
+                      socket.set_recv_buffer_size(buf_size).ok();
+                  }
+                  log::debug!(
+                      "Receive buf size of udp {}: {:?}",
+                      addr,
+                      socket.recv_buffer_size()
+                  );
+              }
+          '@
+          Replace-Exact 'libs/hbb_common/src/udp.rs' ($udpBufferOld.Replace("`r`n", "`n")) ($udpBufferNew.Replace("`r`n", "`n"))
 
           # 4) In-place DXGI_ERROR_ACCESS_LOST recovery (keep VRamEncoder alive instead of 170ms SWITCH teardown).
           Replace-Exact 'libs/scrap/src/dxgi/mod.rs' "    frame_state: FrameState,`n    hdr: Option<hdr::HdrToSdr>,`n}" "    frame_state: FrameState,`n    hdr: Option<hdr::HdrToSdr>,`n    duplication_recovering: bool,`n}"
@@ -1202,7 +1234,7 @@ jobs:
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
             'identity=RustDeskPerf'
-            'perf_patch=mac-ui-v1+v5-amf-depth2-fast-ice-cnstun'
+            'perf_patch=mac-ui-v1+v6-auto-hz-depth2-fix-60fps-udp2m'
             "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
             "librustdesk_dll_sha256=$((Get-FileHash -LiteralPath (Join-Path $app.DirectoryName 'librustdesk.dll') -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
@@ -1210,7 +1242,7 @@ jobs:
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-perf-v5
+          name: rustdesk-windows-x64-perf-v6
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7

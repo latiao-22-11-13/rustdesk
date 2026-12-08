@@ -1579,10 +1579,18 @@ impl<T: InvokeUiSession> Remote<T> {
         });
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
-        let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
-            custom_fps = 30;
-        }
+        #[cfg(windows)]
+        let custom_fps = {
+            let refresh_hz = if self.handler.is_default() {
+                crate::platform::windows::get_display_refresh_hz_and_res(None)
+                    .map(|(_, _, hz)| hz)
+            } else {
+                None
+            };
+            super::viewer_fps_cap(custom_fps, refresh_hz)
+        };
+        #[cfg(not(windows))]
+        let custom_fps = custom_fps.filter(|fps| (5..=240).contains(fps)).unwrap_or(30);
         let inactive_threshold = 15;
         let max_queue_len = self
             .video_threads
@@ -1637,7 +1645,11 @@ impl<T: InvokeUiSession> Remote<T> {
         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
+        if last_auto_fps.is_none()
+            || last_auto_fps.is_some_and(|fps| fps > custom_fps)
+            || should_decrease
+            || should_increase
+        {
             // limited_fps to ensure decoding is faster than encoding
             let mut auto_fps = limited_fps;
             if should_decrease && limited_fps < max_queue_len {
@@ -1789,6 +1801,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
+                        #[cfg(windows)]
+                        if self.handler.is_default() {
+                            self.log_viewer_display_cap(&pi);
+                        }
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
@@ -2624,6 +2640,22 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         true
+    }
+
+    #[cfg(windows)]
+    fn log_viewer_display_cap(&self, pi: &PeerInfo) {
+        let mode = crate::platform::windows::get_display_refresh_hz_and_res(None);
+        let (viewer_w, viewer_h, viewer_hz) = mode.unwrap_or_default();
+        let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
+        let effective_fps_cap = super::viewer_fps_cap(*custom_fps.lock().unwrap(), mode.map(|m| m.2));
+        let (host_w, host_h) = pi
+            .displays
+            .get(pi.current_display as usize)
+            .map(|display| (display.width, display.height))
+            .unwrap_or_default();
+        log::info!(
+            "[display_auto] viewer res={viewer_w}x{viewer_h} hz={viewer_hz} host_res={host_w}x{host_h} effective_fps_cap={effective_fps_cap}"
+        );
     }
 
     fn set_peer_info(&mut self, pi: &PeerInfo) {

@@ -3153,6 +3153,23 @@ pub fn resolutions(name: &str) -> Vec<Resolution> {
     }
 }
 
+pub fn get_display_refresh_hz_and_res(device_name: Option<&str>) -> Option<(u32, u32, u32)> {
+    let device_name = device_name.map(str_to_device_name);
+    let device = device_name
+        .as_ref()
+        .map_or(std::ptr::null(), |name| name.as_ptr());
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
+        if EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut dm) == 0
+            || !(24..=360).contains(&dm.dmDisplayFrequency)
+        {
+            return None;
+        }
+        Some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency))
+    }
+}
+
 pub fn current_resolution(name: &str) -> ResultType<Resolution> {
     let device_name = str_to_device_name(name);
     unsafe {

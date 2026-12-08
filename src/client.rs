@@ -94,6 +94,15 @@ use crate::ui_session_interface::SessionPermissionConfig;
 
 pub use super::lang::*;
 
+#[cfg(windows)]
+fn viewer_fps_cap(custom_fps: Option<usize>, refresh_hz: Option<u32>) -> usize {
+    let cap = refresh_hz.map_or(240, |hz| (hz as usize).min(240));
+    custom_fps
+        .filter(|&fps| fps > 0)
+        .unwrap_or_else(|| refresh_hz.map_or(30, |hz| hz as usize))
+        .min(cap)
+}
+
 mod login_method;
 
 #[cfg(not(target_os = "linux"))]
@@ -3548,6 +3557,14 @@ impl LoginConfigHandler {
                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
         }
+        #[cfg(windows)]
+        if self.conn_type == ConnType::DEFAULT_CONN {
+            let custom_fps = usize::try_from(msg.custom_fps).ok().filter(|&fps| fps > 0);
+            *self.custom_fps.lock().unwrap() = custom_fps;
+            let refresh_hz = crate::platform::windows::get_display_refresh_hz_and_res(None)
+                .map(|(_, _, hz)| hz);
+            msg.custom_fps = viewer_fps_cap(custom_fps, refresh_hz) as _;
+        }
         let view_only = self.get_toggle_option("view-only");
         if view_only {
             msg.disable_keyboard = BoolOption::Yes.into();
@@ -3737,8 +3754,18 @@ impl LoginConfigHandler {
     /// * `save_config` - Save the config.
     pub fn set_custom_fps(&mut self, fps: i32, save_config: bool) -> Message {
         let mut misc = Misc::new();
+        #[cfg(windows)]
+        let advertised_fps = if self.conn_type == ConnType::DEFAULT_CONN && fps > 0 {
+            let refresh_hz = crate::platform::windows::get_display_refresh_hz_and_res(None)
+                .map(|(_, _, hz)| hz);
+            viewer_fps_cap(Some(fps as usize), refresh_hz) as i32
+        } else {
+            fps
+        };
+        #[cfg(not(windows))]
+        let advertised_fps = fps;
         misc.set_option(OptionMessage {
-            custom_fps: fps,
+            custom_fps: advertised_fps,
             ..Default::default()
         });
         let mut msg_out = Message::new();

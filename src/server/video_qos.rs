@@ -7,7 +7,8 @@ use std::{
 
 /*
 FPS adjust:
-a. new user connected => set to INIT_FPS
+a. new user connected => start at INIT_FPS, or DIRECT_START_FPS for a single
+   viewer on verified direct IPv4 WebRTC, subject to the FPS ceiling.
 b. TestDelay reply => update the user's fps from the excess delay, the reply's delay
    above the baseline this connection has shown so far:
      startup: two consecutive replies with excess < 50 ms permit doubling toward
@@ -24,9 +25,9 @@ c. probe outstanding for more than two seconds => halve the fps for every furthe
    second, down to MIN_AUTO_FPS and never above the target it found; the late
    reply does not reduce again. Automatic reductions respect this floor unless
    the viewer requested a lower FPS cap.
-d. second timeout / TestDelay reply => real fps is the minimum over all users;
-   every user starts at INIT_FPS, adapts from its own target and is capped by its
-   own limit, never by that minimum or by another user's limit
+d. second timeout / TestDelay reply => real fps is the minimum over all users
+   and known host display refresh rates. Each viewer adapts from its own target
+   and cap.
 
 ratio adjust:
 a. user set image quality => update to the maximum ratio of the latest quality
@@ -50,8 +51,9 @@ delay:
 // Constants
 pub const FPS: u32 = 30;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 120;
+pub const MAX_FPS: u32 = 240;
 pub const INIT_FPS: u32 = 15;
+const DIRECT_START_FPS: u32 = 60;
 const MIN_AUTO_FPS: u32 = 5;
 
 // Bitrate ratio constants for different quality levels
@@ -268,9 +270,19 @@ struct UserData {
     record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
     direct: bool,
+    direct_ipv4_webrtc: bool,
 }
 
 impl UserData {
+    fn starting_fps(&self, single_viewer: bool) -> u32 {
+        let fps = if single_viewer && self.direct_ipv4_webrtc {
+            DIRECT_START_FPS
+        } else {
+            INIT_FPS
+        };
+        fps.min(self.fps_cap())
+    }
+
     // The frame rate this viewer asked for, from its custom or auto-adjust limit.
     fn fps_cap(&self) -> u32 {
         let mut fps = self.custom_fps.unwrap_or(FPS);
@@ -285,8 +297,9 @@ impl UserData {
 
 #[derive(Default, Debug, Clone)]
 struct DisplayData {
-    send_counter: usize, // Number of times encode during period
+    send_counter: usize, // Frames sent during the period
     support_changing_quality: bool,
+    host_display_hz: Option<u32>,
 }
 
 // Main QoS controller structure
@@ -399,15 +412,17 @@ impl VideoQoS {
 // User session management
 impl VideoQoS {
     // Initialize new user session
-    pub fn on_connection_open(&mut self, id: i32, direct: bool) {
+    pub fn on_connection_open(&mut self, id: i32, direct: bool, direct_ipv4_webrtc: bool) {
         let user = UserData {
             joined_at: Some(self.now()),
             direct,
+            direct_ipv4_webrtc,
             ..Default::default()
         };
         self.users.insert(id, user);
         self.reset_direct_recovery();
         self.abr_config = Config::get_option("enable-abr") != "N";
+        self.adjust_fps();
     }
 
     // Clean up user session
@@ -428,6 +443,7 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.custom_fps = Some(fps);
+            self.adjust_fps();
         }
     }
 
@@ -437,6 +453,7 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.auto_adjust_fps = Some(fps);
+            self.adjust_fps();
         }
     }
 
@@ -471,7 +488,8 @@ impl VideoQoS {
 
     pub fn user_network_delay(&mut self, id: i32, delay: u32) {
         let target_ratio = self.latest_quality().ratio();
-        let track_direct = self.users.len() == 1 && self.in_vbr_state();
+        let single_viewer = self.users.len() == 1;
+        let track_direct = single_viewer && self.in_vbr_state();
         // Fewer frames only save bytes with encoders that size frames for a fixed rate;
         // bitrate-targeted encoders keep the bitrate, so the bitrate has to come down first.
         let bitrate_first = self.can_reduce_bitrate();
@@ -502,11 +520,14 @@ impl VideoQoS {
             user.delay.add_delay(delay);
             let mut avg_delay = user.delay.avg_delay();
             avg_delay = avg_delay.max(10);
-            // Each viewer adapts from its own target, starts at INIT_FPS and is capped
+            // Each viewer adapts from its own target, starts at its route's rate and is capped
             // by its own limit.  The stream follows the slowest viewer in adjust_fps;
             // neither that minimum nor another viewer's limit feeds back into it.
             let user_cap = user.fps_cap();
-            let current_fps = user.delay.fps.unwrap_or(INIT_FPS.min(user_cap));
+            let current_fps = user
+                .delay
+                .fps
+                .unwrap_or_else(|| user.starting_fps(single_viewer));
             let mut fps = current_fps;
 
             // Adaptive FPS adjustment based on network delay:
@@ -619,6 +640,7 @@ impl VideoQoS {
     }
 
     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
+        let single_viewer = self.users.len() == 1;
         let Some(user) = self.users.get_mut(&id) else {
             return;
         };
@@ -635,7 +657,10 @@ impl VideoQoS {
         let reference = match user.delay.stall_reference_fps {
             Some(reference) => reference,
             None => {
-                let reference = user.delay.fps.unwrap_or(INIT_FPS.min(user.fps_cap()));
+                let reference = user
+                    .delay
+                    .fps
+                    .unwrap_or_else(|| user.starting_fps(single_viewer));
                 user.delay.stall_reference_fps = Some(reference);
                 user.delay.on_reduction(reference);
                 reference
@@ -665,7 +690,23 @@ impl VideoQoS {
     }
 
     pub fn remove_display(&mut self, video_service_name: &str) {
-        self.displays.remove(video_service_name);
+        if self
+            .displays
+            .remove(video_service_name)
+            .and_then(|display| display.host_display_hz)
+            .is_some()
+        {
+            self.adjust_fps();
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn set_host_display_hz(&mut self, video_service_name: &str, hz: Option<u32>) -> u32 {
+        if let Some(display) = self.displays.get_mut(video_service_name) {
+            display.host_display_hz = hz;
+        }
+        self.adjust_fps();
+        self.highest_fps()
     }
 
     pub fn update_display_data(&mut self, video_service_name: &str, send_counter: usize) {
@@ -695,6 +736,13 @@ impl VideoQoS {
             .map(|u| u.fps_cap())
             .min()
             .unwrap_or(FPS)
+            .min(
+                self.displays
+                    .values()
+                    .filter_map(|d| d.host_display_hz)
+                    .min()
+                    .unwrap_or(MAX_FPS),
+            )
             .clamp(MIN_FPS, MAX_FPS)
     }
 
@@ -866,19 +914,24 @@ impl VideoQoS {
     // Adjust fps based on network delay and user response time
     fn adjust_fps(&mut self) {
         let highest_fps = self.highest_fps();
+        let single_viewer = self.users.len() == 1;
         // Get minimum fps from all users
         let mut fps = self
             .users
-            .iter()
-            .map(|u| u.1.delay.fps.unwrap_or(INIT_FPS))
+            .values()
+            .map(|user| {
+                user.delay
+                    .fps
+                    .unwrap_or_else(|| user.starting_fps(single_viewer))
+            })
             .min()
             .unwrap_or(INIT_FPS);
 
-        // Every viewer inside its first second keeps the stream at INIT_FPS to
-        // ensure stability; each viewer carries its own start-up clock.
+        // A viewer's first second is limited to the starting rate for its route.
         if self.users.values().any(|u| {
-            u.joined_at
-                .is_some_and(|joined| self.since(joined).as_secs() < 1)
+            !(single_viewer && u.direct_ipv4_webrtc)
+                && u.joined_at
+                    .is_some_and(|joined| self.since(joined).as_secs() < 1)
         }) {
             fps = fps.min(INIT_FPS);
         }
@@ -947,12 +1000,56 @@ mod tests {
     }
 
     #[test]
+    fn only_verified_direct_ipv4_webrtc_starts_at_sixty() {
+        for (direct, direct_ipv4_webrtc, expected) in [
+            (true, true, 60),
+            (true, false, INIT_FPS),
+            (false, false, INIT_FPS),
+        ] {
+            let mut qos = VideoQoS::default();
+            qos.on_connection_open(1, direct, direct_ipv4_webrtc);
+            qos.user_custom_fps(1, 180);
+            assert_eq!(qos.fps(), expected);
+            qos.user_network_delay(1, 10);
+            qos.on_connection_open(2, true, true);
+            qos.user_custom_fps(2, 180);
+            assert_eq!(qos.fps(), INIT_FPS);
+        }
+    }
+
+    #[test]
+    fn host_refresh_and_viewer_cap_limit_startup_and_adapted_fps() {
+        for (host_hz, viewer_fps, expected) in [
+            (48, 180, 48),
+            (60, 180, 60),
+            (144, 180, 144),
+            (180, 180, 180),
+            (180, 144, 144),
+            (360, 240, 240),
+        ] {
+            let mut qos = VideoQoS::default();
+            qos.on_connection_open(1, true, true);
+            qos.user_custom_fps(1, viewer_fps);
+            qos.new_display("monitor".to_owned());
+            qos.set_host_display_hz("monitor", Some(host_hz));
+            assert_eq!(qos.fps(), expected.min(60));
+            qos.advance_ms(1000);
+            for _ in 0..16 {
+                qos.user_network_delay(1, 10);
+            }
+            assert_eq!(qos.fps(), expected);
+            qos.remove_display("monitor");
+            assert_eq!(qos.fps(), viewer_fps);
+        }
+    }
+
+    #[test]
     fn only_a_single_direct_viewer_recovers_quickly_toward_the_clean_ratio() {
         for (direct, viewers) in [(true, 1), (false, 1), (true, 2)] {
             let mut qos = VideoQoS::default();
             qos.first_reply_adjusts_ratio = false;
             for id in 1..=viewers {
-                qos.on_connection_open(id, direct);
+                qos.on_connection_open(id, direct, false);
             }
             qos.abr_config = true;
             qos.user_image_quality(1, 200 << 8);

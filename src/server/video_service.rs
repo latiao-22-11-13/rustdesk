@@ -428,6 +428,8 @@ pub(super) struct CapturerInfo {
     pub origin: (i32, i32),
     pub width: usize,
     pub height: usize,
+    #[cfg(windows)]
+    display_mode: Option<(u32, u32, u32)>,
     pub ndisplay: usize,
     pub current: usize,
     pub privacy_mode_id: i32,
@@ -484,6 +486,10 @@ fn get_capturer_monitor(
 
     let (origin, width, height) = (display.origin(), display.width(), display.height());
     let name = display.name();
+    #[cfg(windows)]
+    let display_mode = crate::platform::windows::get_display_refresh_hz_and_res(
+        (!name.is_empty()).then_some(name.as_str()),
+    );
     log::debug!(
         "#displays={}, current={}, origin: {:?}, width={}, height={}, cpus={}/{}, name:{}",
         ndisplay,
@@ -535,6 +541,8 @@ fn get_capturer_monitor(
         origin,
         width,
         height,
+        #[cfg(windows)]
+        display_mode,
         ndisplay,
         current,
         privacy_mode_id,
@@ -576,6 +584,8 @@ fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
         origin,
         width,
         height,
+        #[cfg(windows)]
+        display_mode: None,
         ndisplay: ncamera,
         current,
         privacy_mode_id,
@@ -650,6 +660,14 @@ fn run(vs: VideoService) -> ResultType<()> {
         c.set_gdi();
     }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
+    #[cfg(windows)]
+    if vs.source.is_monitor() {
+        let (width, height, hz) = c.display_mode.unwrap_or((c.width as u32, c.height as u32, 0));
+        let fps_cap = video_qos.set_host_display_hz(&sp.name(), c.display_mode.map(|mode| mode.2));
+        log::info!(
+            "[display_auto] host display={display_idx} res={width}x{height} hz={hz} fps_cap={fps_cap}"
+        );
+    }
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
     let record_incoming = config::option2bool(
@@ -828,12 +846,20 @@ fn run(vs: VideoService) -> ResultType<()> {
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let capture_started = perf.as_ref().map(|_| Instant::now());
         #[cfg(all(windows, feature = "vram"))]
+        let capture_timeout = if encoder.has_pending() {
+            Duration::from_millis(1)
+        } else {
+            spf
+        };
+        #[cfg(all(windows, feature = "vram"))]
         let capture: std::io::Result<scrap::Frame<'_>> = match prefetched.take() {
             Some(result) => result.map(scrap::Frame::Texture),
-            None => c.frame(spf),
+            None => c.frame(capture_timeout),
         };
         #[cfg(not(all(windows, feature = "vram")))]
         let capture = c.frame(spf);
+        #[cfg(all(windows, feature = "vram"))]
+        let mut emitted_frame = false;
         let res = match capture {
             Ok(frame) => {
                 let capture_time = capture_started.map(|started| started.elapsed());
@@ -912,7 +938,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             let prepare_time = prepare_started.map(|started| started.elapsed());
                             let encode_started = capture_time.map(|_| Instant::now());
                             // `frame` is destructured into a Copy raw texture handle so the
-                            // `&mut c` borrow from `c.frame(spf)` has ended before `capture_next`
+                            // `&mut c` borrow from capture has ended before `capture_next`
                             // acquires the next DXGI texture during AMF's async encode wait.
                             let mut capture_next = || {
                                 let poll_interval = Duration::from_millis(1);
@@ -954,8 +980,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                         perf.record_frame(capture, prepare, encode.elapsed());
                     }
                     static_refresh.on_frame_encoded(&result);
+                    let sent = !result.send_conn_ids.is_empty();
+                    #[cfg(all(windows, feature = "vram"))]
+                    {
+                        emitted_frame = sent;
+                    }
+                    send_counter += usize::from(sent);
                     frame_controller.set_send(now, result.send_conn_ids);
-                    send_counter += 1;
                 }
                 #[cfg(windows)]
                 {
@@ -989,8 +1020,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         perf.as_mut().map(|metrics| &mut metrics.fresh_video),
                     )?;
                     static_refresh.on_frame_encoded(&result);
+                    emitted_frame = !result.send_conn_ids.is_empty();
+                    send_counter += usize::from(emitted_frame);
                     frame_controller.set_send(now, result.send_conn_ids);
-                    send_counter += 1;
                 }
 
                 #[cfg(windows)]
@@ -1042,9 +1074,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                             perf.as_mut().map(|metrics| &mut metrics.warmup_video),
                         )?
                         .send_conn_ids;
-                        static_refresh.on_encoded(!send_conn_ids.is_empty());
+                        let sent = !send_conn_ids.is_empty();
+                        static_refresh.on_encoded(sent);
+                        #[cfg(all(windows, feature = "vram"))]
+                        {
+                            emitted_frame |= sent;
+                        }
+                        send_counter += usize::from(sent);
                         frame_controller.set_send(now, send_conn_ids);
-                        send_counter += 1;
                     }
                 }
                 static_refresh.try_encode(
@@ -1122,6 +1159,10 @@ fn run(vs: VideoService) -> ResultType<()> {
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
+        #[cfg(all(windows, feature = "vram"))]
+        if encoder.has_pending() && !emitted_frame {
+            continue;
+        }
         if elapsed < spf {
             std::thread::sleep(spf - elapsed);
         }
