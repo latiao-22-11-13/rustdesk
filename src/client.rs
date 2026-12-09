@@ -1007,10 +1007,13 @@ impl Client {
         // that has already arrived is taken at once.
         if let Some(udp) = udp.1.as_ref().filter(|_| !legacy_secure) {
             let tm = udp_nat_wait_from;
-            // rtt is the TCP connect time. When it is too short to be a real WAN round trip it
-            // says nothing about the UDP path (a TUN VPN or the LAN gateway answered the
-            // handshake, not the server), so fall back to the flat grace; otherwise trust it.
-            let udp_nat_wait = Self::udp_nat_wait_budget(rtt, carries_offer);
+            // Re-check whether an active WebRTC offer survived `secure_tcp_required`;
+            // if key exchange failed and degraded WebRTC off, restore the full legacy UDP grace.
+            let has_active_offer = webrtc_offerer
+                .as_ref()
+                .and_then(|g| g.stream())
+                .is_some();
+            let udp_nat_wait = Self::udp_nat_wait_budget(rtt, has_active_offer);
             loop {
                 let port = *udp.lock().unwrap();
                 if port > 0 {
@@ -4193,7 +4196,10 @@ pub fn start_video_thread<F, T>(
 
     std::thread::spawn(move || {
         #[cfg(windows)]
-        struct ViewerVideoPriorityGuard(bool);
+        struct ViewerVideoPriorityGuard {
+            timer_set: bool,
+            prev_priority: Option<i32>,
+        }
         #[cfg(windows)]
         impl ViewerVideoPriorityGuard {
             fn new() -> Self {
@@ -4204,19 +4210,42 @@ pub fn start_video_thread<F, T>(
                 #[link(name = "kernel32")]
                 extern "system" {
                     fn GetCurrentThread() -> isize;
+                    fn GetThreadPriority(h_thread: isize) -> i32;
                     fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
                 }
+                const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
                 const THREAD_PRIORITY_HIGHEST: i32 = 2;
-                unsafe {
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                let prev_priority = unsafe {
+                    let h = GetCurrentThread();
+                    let prev = GetThreadPriority(h);
+                    if SetThreadPriority(h, THREAD_PRIORITY_HIGHEST) != 0
+                        && prev != THREAD_PRIORITY_ERROR_RETURN
+                    {
+                        Some(prev)
+                    } else {
+                        None
+                    }
+                };
+                Self {
+                    timer_set: unsafe { timeBeginPeriod(1) == 0 },
+                    prev_priority,
                 }
-                Self(unsafe { timeBeginPeriod(1) == 0 })
             }
         }
         #[cfg(windows)]
         impl Drop for ViewerVideoPriorityGuard {
             fn drop(&mut self) {
-                if self.0 {
+                if let Some(prev) = self.prev_priority {
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn GetCurrentThread() -> isize;
+                        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+                    }
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), prev);
+                    }
+                }
+                if self.timer_set {
                     #[link(name = "winmm")]
                     extern "system" {
                         fn timeEndPeriod(u_period: u32) -> u32;

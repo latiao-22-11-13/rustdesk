@@ -463,19 +463,19 @@ mod tests {
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(10));
         assert_eq!(calls.get(), 0);
 
-        refresh.elapsed_since_encode = Duration::from_millis(50);
+        refresh.elapsed_since_encode = Duration::from_millis(30);
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(10));
         assert_eq!(calls.get(), 0);
 
-        refresh.elapsed_since_encode = Duration::from_millis(100);
+        refresh.elapsed_since_encode = Duration::from_millis(40);
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(10));
         assert_eq!(calls.get(), 1);
 
-        refresh.elapsed_since_encode = Duration::from_millis(33);
+        refresh.elapsed_since_encode = Duration::from_millis(16);
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(10));
         assert_eq!(calls.get(), 1);
 
-        refresh.elapsed_since_encode = Duration::from_secs(1) / 30;
+        refresh.elapsed_since_encode = Duration::from_secs(1) / 60;
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(10));
         assert_eq!(calls.get(), 2);
 
@@ -488,7 +488,7 @@ mod tests {
 
         refresh.on_frame(&EncodeInput::YUV(&[1]));
         refresh.on_encoded(true);
-        refresh.elapsed_since_encode = Duration::from_millis(50);
+        refresh.elapsed_since_encode = Duration::from_millis(30);
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(10));
         assert_eq!(calls.get(), 3);
 

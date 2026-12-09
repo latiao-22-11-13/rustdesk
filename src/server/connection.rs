@@ -1110,17 +1110,29 @@ impl Connection {
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
+                    const MAX_CURSOR_COALESCE_DRAIN: usize = 32;
                     let mut batch: [Option<(Instant, Arc<Message>)>; 2] = [Some((instant, value)), None];
                     if matches!(
                         batch[0].as_ref().and_then(|(_, m)| m.union.as_ref()),
                         Some(message::Union::CursorPosition(_))
                     ) {
-                        while let Ok(next) = rx.try_recv() {
-                            if matches!(next.1.union.as_ref(), Some(message::Union::CursorPosition(_))) {
-                                batch[0] = Some(next);
-                            } else {
-                                batch[1] = Some(next);
-                                break;
+                        let mut drained = 0usize;
+                        while drained < MAX_CURSOR_COALESCE_DRAIN {
+                            match rx.try_recv() {
+                                Ok(next)
+                                    if matches!(
+                                        next.1.union.as_ref(),
+                                        Some(message::Union::CursorPosition(_))
+                                    ) =>
+                                {
+                                    batch[0] = Some(next);
+                                    drained += 1;
+                                }
+                                Ok(next) => {
+                                    batch[1] = Some(next);
+                                    break;
+                                }
+                                Err(_) => break,
                             }
                         }
                     }

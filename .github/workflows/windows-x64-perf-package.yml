@@ -195,10 +195,13 @@ jobs:
           Replace-Exact 'src/core_main.rs' "    if args.contains(&`"--noinstall`".to_string()) {`n        args.clear();`n    }" "    let _no_install = args.contains(&`"--noinstall`".to_string());`n    if _no_install {`n        args.clear();`n    }"
           Replace-Exact 'src/core_main.rs' "        _is_quick_support |= !crate::platform::is_installed()`n            && args.is_empty()`n            && (is_quick_support_exe(&arg_exe)`n                || config::LocalConfig::get_option(`"pre-elevate-service`") == `"Y`"`n                || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));" "        _is_quick_support |= !crate::platform::is_installed()`n            && !_no_install`n            && args.is_empty()`n            && (is_quick_support_exe(&arg_exe)`n                || config::LocalConfig::get_option(`"pre-elevate-service`") == `"Y`"`n                || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));"
 
-          # 2) Enable 1ms Windows timer resolution + THREAD_PRIORITY_HIGHEST in video_service::run for low-jitter 60-240 FPS pacing.
+          # 2) Enable 1ms Windows timer resolution + THREAD_PRIORITY_HIGHEST (restored on Drop) in video_service::run.
           $hiresGuard = @'
           #[cfg(windows)]
-          struct HighResTimerGuard(bool);
+          struct HighResTimerGuard {
+              timer_set: bool,
+              prev_priority: Option<i32>,
+          }
 
           #[cfg(windows)]
           impl HighResTimerGuard {
@@ -210,20 +213,43 @@ jobs:
                   #[link(name = "kernel32")]
                   extern "system" {
                       fn GetCurrentThread() -> isize;
+                      fn GetThreadPriority(h_thread: isize) -> i32;
                       fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
                   }
+                  const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
                   const THREAD_PRIORITY_HIGHEST: i32 = 2;
-                  unsafe {
-                      let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                  let prev_priority = unsafe {
+                      let h = GetCurrentThread();
+                      let prev = GetThreadPriority(h);
+                      if SetThreadPriority(h, THREAD_PRIORITY_HIGHEST) != 0
+                          && prev != THREAD_PRIORITY_ERROR_RETURN
+                      {
+                          Some(prev)
+                      } else {
+                          None
+                      }
+                  };
+                  Self {
+                      timer_set: unsafe { timeBeginPeriod(1) == 0 },
+                      prev_priority,
                   }
-                  Self(unsafe { timeBeginPeriod(1) == 0 })
               }
           }
 
           #[cfg(windows)]
           impl Drop for HighResTimerGuard {
               fn drop(&mut self) {
-                  if self.0 {
+                  if let Some(prev) = self.prev_priority {
+                      #[link(name = "kernel32")]
+                      extern "system" {
+                          fn GetCurrentThread() -> isize;
+                          fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+                      }
+                      unsafe {
+                          let _ = SetThreadPriority(GetCurrentThread(), prev);
+                      }
+                  }
+                  if self.timer_set {
                       #[link(name = "winmm")]
                       extern "system" {
                           fn timeEndPeriod(u_period: u32) -> u32;
@@ -1010,8 +1036,15 @@ jobs:
           cargo metadata --format-version 1 | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed after vendored patches' }
           git diff -- Cargo.lock
-          cargo metadata --locked --format-version 1 | Out-Null
+          $meta = cargo metadata --locked --format-version 1 --features hwcodec,vram,flutter | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'cargo metadata --locked failed after vendored patches' }
+          foreach ($pkgName in @('hwcodec', 'webrtc-util', 'webrtc-sctp')) {
+            $pkg = $meta.packages | Where-Object { $_.name -eq $pkgName } | Select-Object -First 1
+            if (-not $pkg -or $pkg.manifest_path -notmatch 'vendor[\\/](hwcodec|webrtc)') {
+              throw "Expected vendored package for $pkgName, got: $($pkg.manifest_path)"
+            }
+            Write-Host "Verified vendored crate: $pkgName -> $($pkg.manifest_path)"
+          }
 
       - name: Set up pinned vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
@@ -1134,6 +1167,8 @@ jobs:
           Set-Content -Encoding UTF8 -Path ./RELEASE_NOTES.md -Value $notes
           gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -eq 0) {
+            gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" -f "sha=$env:GITHUB_SHA" -F force=true
+            if ($LASTEXITCODE -ne 0) { throw "Failed to update tag $tag to $env:GITHUB_SHA" }
             gh release upload $tag rustdesk-windows-x64-perf-v10.zip ./rustdesk/BUILD-INFO.txt SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
             gh release edit $tag --title $title --notes-file ./RELEASE_NOTES.md --latest --repo $env:GITHUB_REPOSITORY

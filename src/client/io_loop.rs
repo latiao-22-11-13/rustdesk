@@ -29,15 +29,17 @@ const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
 #[inline]
 fn coalescable_mouse_move_key(
     data: &Data,
-) -> Option<(i32, &[hbb_common::protobuf::EnumOrUnknown<ControlKey>])> {
+) -> Option<&[hbb_common::protobuf::EnumOrUnknown<ControlKey>]> {
     let Data::Message(msg) = data else {
         return None;
     };
     let Some(message::Union::MouseEvent(ev)) = msg.union.as_ref() else {
         return None;
     };
-    if (ev.mask & crate::input::MOUSE_TYPE_MASK) == crate::input::MOUSE_TYPE_MOVE {
-        Some((ev.mask, ev.modifiers.as_slice()))
+    // Only coalesce unpressed hover moves (`mask == MOUSE_TYPE_MOVE == 0`):
+    // button-held drags (`mask >> 3 != 0`) keep every intermediate point intact.
+    if ev.mask == crate::input::MOUSE_TYPE_MOVE {
+        Some(ev.modifiers.as_slice())
     } else {
         None
     }
@@ -349,14 +351,21 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(mut d) = d {
+                                const MAX_MOUSE_COALESCE_DRAIN: usize = 64;
                                 let mut trailing = None;
                                 if coalescable_mouse_move_key(&d).is_some() {
-                                    while let Ok(next) = self.receiver.try_recv() {
-                                        if same_mouse_move_class(&d, &next) {
-                                            d = next;
-                                        } else {
-                                            trailing = Some(next);
-                                            break;
+                                    let mut drained = 0usize;
+                                    while drained < MAX_MOUSE_COALESCE_DRAIN {
+                                        match self.receiver.try_recv() {
+                                            Ok(next) if same_mouse_move_class(&d, &next) => {
+                                                d = next;
+                                                drained += 1;
+                                            }
+                                            Ok(next) => {
+                                                trailing = Some(next);
+                                                break;
+                                            }
+                                            Err(_) => break,
                                         }
                                     }
                                 }
