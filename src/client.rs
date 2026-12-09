@@ -4193,6 +4193,43 @@ pub fn start_video_thread<F, T>(
 
     std::thread::spawn(move || {
         #[cfg(windows)]
+        struct ViewerVideoPriorityGuard(bool);
+        #[cfg(windows)]
+        impl ViewerVideoPriorityGuard {
+            fn new() -> Self {
+                #[link(name = "winmm")]
+                extern "system" {
+                    fn timeBeginPeriod(u_period: u32) -> u32;
+                }
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn GetCurrentThread() -> isize;
+                    fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+                }
+                const THREAD_PRIORITY_HIGHEST: i32 = 2;
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                }
+                Self(unsafe { timeBeginPeriod(1) == 0 })
+            }
+        }
+        #[cfg(windows)]
+        impl Drop for ViewerVideoPriorityGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    #[link(name = "winmm")]
+                    extern "system" {
+                        fn timeEndPeriod(u_period: u32) -> u32;
+                    }
+                    unsafe {
+                        timeEndPeriod(1);
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        let _viewer_priority_guard = ViewerVideoPriorityGuard::new();
+        #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
         let mut video_handler = None;

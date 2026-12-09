@@ -1110,63 +1110,86 @@ impl Connection {
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
-                    let latency = instant.elapsed().as_millis() as i64;
-                    #[allow(unused_mut)]
-                    let mut msg = value;
+                    let mut batch: [Option<(Instant, Arc<Message>)>; 2] = [Some((instant, value)), None];
+                    if matches!(
+                        batch[0].as_ref().and_then(|(_, m)| m.union.as_ref()),
+                        Some(message::Union::CursorPosition(_))
+                    ) {
+                        while let Ok(next) = rx.try_recv() {
+                            if matches!(next.1.union.as_ref(), Some(message::Union::CursorPosition(_))) {
+                                batch[0] = Some(next);
+                            } else {
+                                batch[1] = Some(next);
+                                break;
+                            }
+                        }
+                    }
+                    let mut should_break = false;
+                    for (instant, value) in batch.into_iter().flatten() {
+                        let latency = instant.elapsed().as_millis() as i64;
+                        #[allow(unused_mut)]
+                        let mut msg = value;
 
-                    if latency > 1000 {
+                        if latency > 250 {
+                            match &msg.union {
+                                Some(message::Union::AudioFrame(_)) => {
+                                    // log::info!("audio frame latency {}", instant.elapsed().as_secs_f32());
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         match &msg.union {
-                            Some(message::Union::AudioFrame(_)) => {
-                                // log::info!("audio frame latency {}", instant.elapsed().as_secs_f32());
-                                continue;
+                            Some(message::Union::Misc(m)) => {
+                                match &m.union {
+                                    Some(misc::Union::StopService(_)) => {
+                                        conn.send_close_reason_no_retry("").await;
+                                        conn.on_close("stop service", false).await;
+                                        should_break = true;
+                                        break;
+                                    }
+                                    _ => {},
+                                }
+                            }
+                            Some(message::Union::PeerInfo(_pi)) => {
+                                conn.refresh_video_display(None);
+                                #[cfg(target_os = "macos")]
+                                conn.retina.set_displays(&_pi.displays);
+                            }
+                            Some(message::Union::CursorPosition(pos)) => {
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                {
+                                    if conn.follow_remote_cursor {
+                                        conn.handle_cursor_switch_display(pos.clone()).await;
+                                    }
+                                }
+                                #[cfg(target_os = "macos")]
+                                if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
+                                    msg = Arc::new(new_msg);
+                                }
+                            }
+                            Some(message::Union::MultiClipboards(_multi_clipboards)) => {
+                                #[cfg(not(target_os = "ios"))]
+                                if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
+                                    if let Err(err) = conn.stream.send(&msg_out).await {
+                                        conn.on_close(&err.to_string(), false).await;
+                                        should_break = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
                             }
                             _ => {}
                         }
-                    }
-                    match &msg.union {
-                        Some(message::Union::Misc(m)) => {
-                            match &m.union {
-                                Some(misc::Union::StopService(_)) => {
-                                    conn.send_close_reason_no_retry("").await;
-                                    conn.on_close("stop service", false).await;
-                                    break;
-                                }
-                                _ => {},
-                            }
-                        }
-                        Some(message::Union::PeerInfo(_pi)) => {
-                            conn.refresh_video_display(None);
-                            #[cfg(target_os = "macos")]
-                            conn.retina.set_displays(&_pi.displays);
-                        }
-                        Some(message::Union::CursorPosition(pos)) => {
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            {
-                                if conn.follow_remote_cursor {
-                                    conn.handle_cursor_switch_display(pos.clone()).await;
-                                }
-                            }
-                            #[cfg(target_os = "macos")]
-                            if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
-                                msg = Arc::new(new_msg);
-                            }
-                        }
-                        Some(message::Union::MultiClipboards(_multi_clipboards)) => {
-                            #[cfg(not(target_os = "ios"))]
-                            if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
-                                if let Err(err) = conn.stream.send(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
 
-                    let msg: &Message = &msg;
-                    if let Err(err) = conn.stream.send(msg).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        let msg: &Message = &msg;
+                        if let Err(err) = conn.stream.send(msg).await {
+                            conn.on_close(&err.to_string(), false).await;
+                            should_break = true;
+                            break;
+                        }
+                    }
+                    if should_break {
                         break;
                     }
                 },

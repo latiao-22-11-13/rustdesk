@@ -329,19 +329,19 @@ impl MouseCursorService {
 
 pub fn new_cursor() -> ServiceTmpl<MouseCursorSub> {
     let svc = MouseCursorService::new(NAME_CURSOR.to_owned(), true);
-    ServiceTmpl::<MouseCursorSub>::repeat::<StateCursor, _, _>(&svc.clone(), 33, run_cursor);
+    ServiceTmpl::<MouseCursorSub>::repeat::<StateCursor, _, _>(&svc.clone(), 16, run_cursor);
     svc.sp
 }
 
 pub fn new_pos() -> GenericService {
     let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), false);
-    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 33, run_pos);
+    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 8, run_pos);
     svc.sp
 }
 
 pub fn new_window_focus() -> GenericService {
     let svc = EmptyExtraFieldService::new(NAME_WINDOW_FOCUS.to_owned(), false);
-    GenericService::repeat::<StateWindowFocus, _, _>(&svc.clone(), 33, run_window_focus);
+    GenericService::repeat::<StateWindowFocus, _, _>(&svc.clone(), 16, run_window_focus);
     svc.sp
 }
 

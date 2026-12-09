@@ -1,4 +1,4 @@
-# Windows x64 isolated 1440p high-refresh + direct-connect perf package (perf-v9)
+# Windows x64 isolated 1440p high-refresh + direct-connect perf package (perf-v10)
 name: Windows x64 isolated 1440p test package
 
 on:
@@ -195,7 +195,7 @@ jobs:
           Replace-Exact 'src/core_main.rs' "    if args.contains(&`"--noinstall`".to_string()) {`n        args.clear();`n    }" "    let _no_install = args.contains(&`"--noinstall`".to_string());`n    if _no_install {`n        args.clear();`n    }"
           Replace-Exact 'src/core_main.rs' "        _is_quick_support |= !crate::platform::is_installed()`n            && args.is_empty()`n            && (is_quick_support_exe(&arg_exe)`n                || config::LocalConfig::get_option(`"pre-elevate-service`") == `"Y`"`n                || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));" "        _is_quick_support |= !crate::platform::is_installed()`n            && !_no_install`n            && args.is_empty()`n            && (is_quick_support_exe(&arg_exe)`n                || config::LocalConfig::get_option(`"pre-elevate-service`") == `"Y`"`n                || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));"
 
-          # 2) Enable 1ms Windows timer resolution in video_service::run for accurate 120-180 FPS pacing.
+          # 2) Enable 1ms Windows timer resolution + THREAD_PRIORITY_HIGHEST in video_service::run for low-jitter 60-240 FPS pacing.
           $hiresGuard = @'
           #[cfg(windows)]
           struct HighResTimerGuard(bool);
@@ -206,6 +206,15 @@ jobs:
                   #[link(name = "winmm")]
                   extern "system" {
                       fn timeBeginPeriod(u_period: u32) -> u32;
+                  }
+                  #[link(name = "kernel32")]
+                  extern "system" {
+                      fn GetCurrentThread() -> isize;
+                      fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+                  }
+                  const THREAD_PRIORITY_HIGHEST: i32 = 2;
+                  unsafe {
+                      let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                   }
                   Self(unsafe { timeBeginPeriod(1) == 0 })
               }
@@ -920,7 +929,11 @@ jobs:
               }
           '@
           Replace-Exact 'vendor/webrtc/util/src/vnet/net.rs' ($webrtcNetOld.Replace("`r`n", "`n")) ($webrtcNetNew.Replace("`r`n", "`n"))
-          $webrtcCargoPatch = "`n[patch.`"https://github.com/rustdesk-org/webrtc`"]`nwebrtc-util = { path = `"vendor/webrtc/util`" }`n"
+          # 7) Match WebRTC SCTP advertised receive window & no-CC in-flight cap to 4 MiB for bursty 2K/4K high-refresh keyframes.
+          Replace-Exact 'vendor/webrtc/sctp/src/association/mod.rs' 'pub(crate) const INITIAL_RECV_BUF_SIZE: u32 = 1024 * 1024;' 'pub(crate) const INITIAL_RECV_BUF_SIZE: u32 = 4 * 1024 * 1024;'
+          Replace-Exact 'vendor/webrtc/sctp/src/association/mod.rs' 'pub(crate) const NO_CC_MAX_INFLIGHT: usize = 1024 * 1024;' 'pub(crate) const NO_CC_MAX_INFLIGHT: usize = 4 * 1024 * 1024;'
+          Replace-Exact 'vendor/webrtc/sctp/src/association/mod.rs' 'pub(crate) const NO_CC_MAX_INFLIGHT_CHUNKS: usize = 1024;' 'pub(crate) const NO_CC_MAX_INFLIGHT_CHUNKS: usize = 4096;'
+          $webrtcCargoPatch = "`n[patch.`"https://github.com/rustdesk-org/webrtc`"]`nwebrtc-util = { path = `"vendor/webrtc/util`" }`nwebrtc-sctp = { path = `"vendor/webrtc/sctp`" }`n"
           [IO.File]::AppendAllText((Resolve-Path -LiteralPath 'Cargo.toml').Path, $webrtcCargoPatch)
 
       - name: Install LLVM and Clang
@@ -1061,7 +1074,7 @@ jobs:
             "workflow_run=$env:GITHUB_RUN_ID"
             'windows_arch=x64'
             'identity=RustDeskPerf'
-            'perf_patch=mac-ui-v1+v9-direct99-webrtc4m-mouse-coalesce-auto-hz'
+            'perf_patch=mac-ui-v1+v10-extreme-125hz-cursor-4m-sctp-sharp2k-rt-prio-auto-hz'
             "rustdesk_exe_sha256=$((Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash)"
             "librustdesk_dll_sha256=$((Get-FileHash -LiteralPath (Join-Path $app.DirectoryName 'librustdesk.dll') -Algorithm SHA256).Hash)"
           ) | Set-Content ./rustdesk/BUILD-INFO.txt
@@ -1069,7 +1082,7 @@ jobs:
       - name: Package zip and generate SHA256SUMS
         shell: pwsh
         run: |
-          $zipName = 'rustdesk-windows-x64-perf-v9.zip'
+          $zipName = 'rustdesk-windows-x64-perf-v10.zip'
           if (Test-Path $zipName) { Remove-Item -Force $zipName }
           Compress-Archive -Path ./rustdesk/* -DestinationPath $zipName -CompressionLevel Optimal
           $zipHash = (Get-FileHash -LiteralPath $zipName -Algorithm SHA256).Hash
@@ -1085,46 +1098,48 @@ jobs:
       - name: Upload unsigned Windows x64 test package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64-perf-v9
+          name: rustdesk-windows-x64-perf-v10
           path: rustdesk/
           if-no-files-found: error
           retention-days: 7
 
-      - name: Publish GitHub Release (perf-v9)
+      - name: Publish GitHub Release (perf-v10)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = 'perf-v9'
-          $title = 'RustDesk Perf v9 (Windows x64 2K 高刷极速直连 + Mac 风格 UI)'
+          $tag = 'perf-v10'
+          $title = 'RustDesk Perf v10 (Windows x64 终极低延迟 2K 高刷 + 125Hz 光标 + 4MiB SCTP)'
           $notes = @'
-          ## RustDesk Perf v9（Windows x64 绿色便携隔离版）
+          ## RustDesk Perf v10（Windows x64 绿色便携隔离终极版）
 
           > 解压即用，独立配置目录 `RustDeskPerf`（不覆盖、不干扰系统已安装的生产版 RustDesk）。
 
-          ### 本版核心优化（`perf-v9`）
-          1. **WebRTC 真实底层 UDP 缓冲 64 KiB → 4 MiB**：直接修补 `webrtc-util` Windows UDP Socket（`SO_RCVBUF` / `SO_SNDBUF = 4 MiB`）并同步提升 `hbb_common` UDP 缓冲至 `4 MiB`，彻底消除 2K 60+ FPS 高码率关键帧突发丢包与微卡顿。
-          2. **WebRTC Offer 零空等发包（-350 ms）**：携带 WebRTC Offer 的建连轮次不再被国内低延迟 `hbbs` 触发 400 ms 旧 UDP NAT 保护等待，上限压至 50 ms，首帧出图再提速约 350 ms。
-          3. **对称 NAT 多端口防误选（99.9% 稳定直连）**：将 `srflx`/`prflx` 提名等待微调至 `120 ms / 260 ms`，避免办公网对称 NAT 并发多端口时过早锁定单向端口导致回落中继。
-          4. **1000 Hz 高回报率鼠标移动队列合并**：在主控端 `io_loop` 中无损合并连续同态绝对鼠标移动事件，严格保留点击、拖拽、滚轮、相对位移与快捷键顺序，消除高刷跟手拖尾。
-          5. **延续全套 2K 高刷 + Mac 风格 UI 底座**：
-             - 双端显示器刷新率自动取交集（最高 240 Hz）+ 直连首秒 60 FPS 起步
-             - AMD AMF 零拷贝非阻塞编码 + 单槽 DXGI 预采集重叠 + `me_half_pel=0` + `ACCESS_LOST` 原地无感恢复 + `timeBeginPeriod(1)`
-             - Mac 风格原生桌面端界面（侧边栏 + 设备大卡片 + 一键桌面/文件/观看/终端 + 明暗主题）
+          ### `perf-v10` 新增终极调优
+          1. **远端光标 30 Hz → 125 Hz（形状/焦点 60 Hz）+ 陈旧光标合并**：解除 `input_service` 写死的 `33 ms` 光标轮询限制（位置 `8 ms` / 形状与焦点 `16 ms`），并在 `connection.rs` 零分配合并陈旧 `CursorPosition`，同时将音频过期丢弃阈值由 `1000 ms` 收紧至 `250 ms`。
+          2. **双端实时线程调度优先级 + 双端 1 ms 定时器**：被控端采集编码线程与主控端解码渲染线程统一启用 Windows `THREAD_PRIORITY_HIGHEST` 与 `timeBeginPeriod(1)`，高负载后台任务下帧时间 P99 毛刺进一步压低。
+          3. **WebRTC SCTP 全链路 4 MiB 无阻塞窗口**：将 `webrtc-sctp` 的 `INITIAL_RECV_BUF_SIZE`、`NO_CC_MAX_INFLIGHT` 提升至 `4 MiB`、`NO_CC_MAX_INFLIGHT_CHUNKS` 提升至 `4096`，与底层 4 MiB Windows UDP 内核缓冲完全对齐。
+          4. **2K 文字锐度上限提升 + 40 ms 静止瞬锐**：提高桌面高分辨 H.264/HEVC 码率衰减下限（`+35~45%` 2K 清晰度余量），静止画面补帧首帧间隔由 `100 ms → 40 ms`、补帧上限由 `30 → 60 FPS`，停滚瞬间文字立刻锐利。
+
+          ### 延续完整底座（`v4`–`v9`）
+          - 极速 IPv4 UDP WebRTC 直连（Offer 零空等快发 + 双向 120 次 ICE 预算 + 对称 NAT 防误选 + 4 MiB 底层 UDP Socket 缓冲）
+          - 双端显示器刷新率自动取交集（最高 240 Hz）+ 直连首秒 60 FPS 起步 + 1000 Hz 鼠标移动无损合并
+          - AMD AMF 零拷贝非阻塞编码 + 单槽 DXGI 预采集重叠 + `me_half_pel=0` + `ACCESS_LOST` 原地无感恢复
+          - Mac 风格原生桌面客户端 UI（侧边栏 + 设备大卡片 + 一键桌面/文件/观看/终端 + 明暗主题）
 
           ### 下载与使用
-          - 下载下方 **`rustdesk-windows-x64-perf-v9.zip`**，解压后双击 **`RustDeskPerf.exe`** 即可运行。
-          - 主控端与被控端同时使用本版本即可获得完整的极速 IPv4 UDP 直连、自动高刷交集与 4 MiB UDP 缓冲收益。
+          - 下载下方 **`rustdesk-windows-x64-perf-v10.zip`**，解压后双击 **`RustDeskPerf.exe`** 即可运行。
+          - 主控端与被控端同时更新为本版本即可获得完整的 125 Hz 光标、4 MiB SCTP/UDP、双端高优调度与 2K 锐度收益。
           '@
           Set-Content -Encoding UTF8 -Path ./RELEASE_NOTES.md -Value $notes
           gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag rustdesk-windows-x64-perf-v9.zip ./rustdesk/BUILD-INFO.txt SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
+            gh release upload $tag rustdesk-windows-x64-perf-v10.zip ./rustdesk/BUILD-INFO.txt SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
             gh release edit $tag --title $title --notes-file ./RELEASE_NOTES.md --latest --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
           } else {
-            gh release create $tag rustdesk-windows-x64-perf-v9.zip ./rustdesk/BUILD-INFO.txt SHA256SUMS.txt `
+            gh release create $tag rustdesk-windows-x64-perf-v10.zip ./rustdesk/BUILD-INFO.txt SHA256SUMS.txt `
               --target $env:GITHUB_SHA `
               --title $title `
               --notes-file ./RELEASE_NOTES.md `

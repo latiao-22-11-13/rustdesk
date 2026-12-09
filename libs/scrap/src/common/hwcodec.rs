@@ -268,13 +268,13 @@ impl HwRamEncoder {
             }
         } else if h264 {
             if base > threshold {
-                1.0 + 1.0 / (1.0 + (base - threshold) * decay_rate)
+                1.6 + 0.4 / (1.0 + (base - threshold) * decay_rate)
             } else {
                 2.0
             }
         } else {
             if base > threshold {
-                1.0 + 0.5 / (1.0 + (base - threshold) * decay_rate)
+                1.3 + 0.2 / (1.0 + (base - threshold) * decay_rate)
             } else {
                 1.5
             }

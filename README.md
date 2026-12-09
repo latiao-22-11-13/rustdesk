@@ -6,22 +6,25 @@
 ---
 
 ## 下载与安装（Releases 直接下载）
-- 前往 [Releases 最新版本](https://github.com/latiao-22-11-13/rustdesk/releases/latest) 下载 **`rustdesk-windows-x64-perf-v9.zip`**，解压后运行 **`RustDeskPerf.exe`** 即可使用。
+- 前往 [Releases 最新版本](https://github.com/latiao-22-11-13/rustdesk/releases/latest) 下载 **`rustdesk-windows-x64-perf-v10.zip`**，解压后运行 **`RustDeskPerf.exe`** 即可使用。
 - 采用独立便携配置身份（`RustDeskPerf`），**不覆盖、不干扰**系统已安装的生产版 RustDesk。
 
 ---
 
-## 核心优化特性（`perf-v9`）
+## 核心优化特性（`perf-v10`）
 
-### 1. 极速高命中 IPv4 UDP WebRTC 直连
+### 1. 极速高命中 IPv4 UDP WebRTC 直连与 4 MiB 全链路传输
 - **WebRTC Offer 零空等快发（`src/client.rs`）**：携带 WebRTC SDP Offer 的建连轮次不再因国内低 RTT `hbbs` 被强制等待 400 ms 旧 UDP NAT 保护窗，上限收敛至 50 ms，出图建连再快 ~350 ms。
 - **SDP Answer 后独立宽限计时（`src/client.rs`）**：早到的 TCP 中继不再提前消耗直连等待窗口；在 SDP Answer 真正落地后给予完整 4 秒直连宽限期，若确认无直连能力则立即放行中继不空等，并输出 `[direct_race]` 决策日志。
 - **双向 120 次 ICE 打洞预算 + 对称 NAT 防误选（`libs/hbb_common/src/webrtc.rs`）**：修补上游 Offerer 默认仅 7 次绑定重试导致打洞提前取消的短板；主被控统一启用 50 ms ICE 探测间隔与 `host 0ms / srflx 120ms / prflx 260ms / relay 2000ms` 提名策略，避免办公网对称 NAT 并发多端口时误锁单向端口，跨网 IPv4 UDP 打洞压至 **~200–350 ms**。
 - **国内网络环境定向优化**：Windows 直连锁定 `UDP4`，屏蔽 `169.254.0.0/16` APIPA 无效地址与 IPv6 STUN 噪声，替换超时的海外默认 STUN 为国内低延迟 STUN（保留 `ice-servers` 自定义覆盖），Trickle ICE 桥接轮询由 100 ms 降至 10 ms。
-- **4 MiB 真实 WebRTC UDP 内核缓冲（`webrtc-util` + `libs/hbb_common/src/udp.rs`）**：直接修补 Windows 上 WebRTC 底层 ICE/DTLS/SCTP UDP Socket 的 `SO_RCVBUF`/`SO_SNDBUF`（由 Windows 默认 64 KiB 提升至 **4 MiB**），彻底消除 2K 高码率关键帧突发丢包。
+- **4 MiB 真实 WebRTC UDP + SCTP 全链路窗口（`webrtc-util` + `webrtc-sctp` + `libs/hbb_common/src/udp.rs`）**：将 Windows 上 WebRTC 底层 UDP `SO_RCVBUF`/`SO_SNDBUF` 由 64 KiB 提至 **4 MiB**，同步将 SCTP 接收与在途窗口由 1 MiB 提至 **4 MiB / 4096 chunks**，消除 2K 高码率关键帧突发丢包与阻塞。
 
-### 2. 1000 Hz 鼠标低延迟与 2K 零拷贝硬件编解码
+### 2. 125 Hz 光标、1000 Hz 鼠标合并、双端高优调度与 2K 锐度
+- **远端光标 125 Hz + 形状/焦点 60 Hz + 陈旧光标合并（`src/server/input_service.rs`, `src/server/connection.rs`）**：打破上游写死的 30 Hz 光标轮询，并在发送端零分配合并陈旧 `CursorPosition`，音频过期丢弃阈值收紧至 `250 ms`。
 - **高回报率鼠标移动无损合并（`src/client/io_loop.rs`）**：在主控端事件循环中对连续同态绝对鼠标移动进行零分配合并，严格保留点击、拖拽、滚轮、相对位移与修饰键顺序，消除高回报率鼠标拖尾堆积。
+- **双端实时线程优先级 + 双端 1 ms 定时器（`src/client.rs`, `src/server/video_service.rs`）**：被控采集编码线程与主控解码渲染线程统一启用 Windows `THREAD_PRIORITY_HIGHEST` 与 `timeBeginPeriod(1)`，降低后台负载下的 P99 抖动。
+- **2K 文字锐度上限提升 + 40 ms 静止瞬锐（`libs/scrap/src/common/hwcodec.rs`, `src/server/video_service/static_refresh.rs`）**：提升 2K 高分辨 H.264/HEVC 码率衰减下限并将静止画面首帧锐化等待由 100 ms 压至 40 ms（最高 60 FPS）。
 - **DXGI `ACCESS_LOST` 原地无感恢复（`libs/scrap/src/dxgi/mod.rs`）**：仅重建 `IDXGIOutputDuplication` 而不销毁 `VRamEncoder`，彻底消除周期性百毫秒级画面冻结。
 - **AMD AMF / VRAM 零拷贝深度调优**：引入 FFmpeg 7.1.1 非阻塞轮询补丁 [0016-amf-async-poll-pending.patch](res/vcpkg/ffmpeg/patch/0016-amf-async-poll-pending.patch)，启用 `ultralowlatency`、`speed`、`vbr_latency`、`me_quarter_pel=0`、`me_half_pel=0`、`CONSTRAINED_BASELINE` / `CAVLC` 与单槽 DXGI 预采集重叠，同时开启 Windows `timeBeginPeriod(1)` 1 ms 定时器精度。
 - **实测对比（2560×1440，RX 580 被控 ↔ RTX 3070 Ti 主控，公网直连）**：

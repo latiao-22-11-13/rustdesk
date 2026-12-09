@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_REPEAT_FPS: u32 = 30;
+const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(40);
+const MAX_REPEAT_FPS: u32 = 60;
 const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
 
